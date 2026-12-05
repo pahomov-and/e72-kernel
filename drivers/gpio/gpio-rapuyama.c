@@ -28,8 +28,13 @@
  *
  *   0x04 bank enable (1 while any pin is enabled)   0x08 raw state
  *   0x10 write bits -> enable                       0x14 write bits -> disable
- *   0x18 enabled mask                               0x20 write bits -> ack
+ *   0x0c enabled mask                               0x20 write bits -> ack
  *   0x28 / 0x2c write bits -> edge / level          0x34 / 0x38 polarity
+ *
+ * The second block is indexed by the egpio "logical" pin number: pins 0..87
+ * as they are, pins 106..137 as pin - 18 (E72 egpio table 0x800a7830: pin 119
+ * -> line 303, bank 3 bit 5). ry_irq_ranges and the irq registers below use
+ * that logical number, so an interrupt on pin 119 is <&gpio 101 ...>.
  *
  * 0x34 = high/rising, 0x38 = low/falling: checked on the E5, the active
  * high wl1251 irq (gpio 73) only fires with 0x34.
@@ -60,7 +65,9 @@
 #define RY_IRQ_RAW	0x08
 #define RY_IRQ_EN	0x10
 #define RY_IRQ_DIS	0x14
-#define RY_IRQ_ENABLED	0x18
+/* enable state. 0x0c mirrors what was written to 0x10 (register dump under
+ * linux on the E72); 0x18, used here before, did not follow a write to 0x14 */
+#define RY_IRQ_ENABLED	0x0c
 #define RY_IRQ_ACK	0x20
 #define RY_IRQ_EDGE	0x28
 #define RY_IRQ_LEVEL	0x2c
