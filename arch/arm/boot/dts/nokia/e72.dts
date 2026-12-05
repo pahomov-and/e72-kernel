@@ -49,6 +49,16 @@
 	};
 
 	soc {
+		/* CPU to 597 MHz before calibrate_delay (clk-rapuyama-e5-cpu.c, upstream fluffleswaffles/linux
+		 * e5 60da92c73560): Linux kept the clock Symbian's DVFS had chosen (597, 450 or 192 MHz; the first
+		 * E72 boot ran at 189.84 BogoMIPS). E72 checked read-only 2026-12-06 at 597 MHz: PLL0 word
+		 * 0x20032604 = 0x1188, 0x20033090 = 0x229 (bit 0x10 clear: not on the 192 MHz source),
+		 * 0x20033100 = 0x10a (bit 0x80 clear: PLL0 powered), 0x200331f0 = 0xb (bit 3: locked) - the
+		 * E5's registers and values */
+		cpu-clock@20032600 {
+			compatible = "nokia,rapuyama-e5-cpu-clock";
+			reg = <0x20032600 0x10>, <0x20033000 0x200>;
+		};
 	};
 };
 
