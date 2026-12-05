@@ -54,7 +54,14 @@ struct isi_sim_adc { __u32 channel, value; };
  */
 static const struct { u8 dev, reg; } sim_pmic_writes[] = {
 	{ 1, 0x1c }, { 1, 0x1d }, { 1, 0x1e }, { 2, 0x01 }, { 2, 0x03 },
+	{ 2, 0x04 },	/* E72: written (0x5000) when the modem leaves RF_INACTIVE (offline -> normal) */
 };
+
+/* development: pass writes outside the list too and log each one, to learn what the
+ * firmware needs (e.g. the radio switch-on). Off by default. */
+static bool pmic_learn;
+module_param(pmic_learn, bool, 0644);
+MODULE_PARM_DESC(pmic_learn, "allow and log PMIC writes outside the SIM allowlist (development)");
 
 struct sim_bridge {
 	void __iomem *regs;
@@ -214,9 +221,13 @@ static long sim_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		if (p.device < 1 || p.device > 2 || p.reg >= 0x20 || p.value > 0xffff)
 			return -EINVAL;
 		if (p.write && !sim_pmic_write_ok(p.device, p.reg)) {
-			dev_warn_ratelimited(b->misc.this_device, "PMIC write %u.%02x = %04x refused\n",
-					     p.device, p.reg, p.value);
-			return -EPERM;
+			if (!READ_ONCE(pmic_learn)) {
+				dev_warn_ratelimited(b->misc.this_device, "PMIC write %u.%02x = %04x refused\n",
+						     p.device, p.reg, p.value);
+				return -EPERM;
+			}
+			dev_info(b->misc.this_device, "PMIC write %u.%02x = %04x (learn)\n",
+				 p.device, p.reg, p.value);
 		}
 		ret = rapuyama_pmic_update(p.device, p.reg, p.write ? 0xffff : 0, p.value, &old);
 		if (ret)
