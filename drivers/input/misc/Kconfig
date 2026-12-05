@@ -956,4 +956,12 @@ config INPUT_STPMIC1_ONKEY
 	  To compile this driver as a module, choose M here: the
 	  module will be called stpmic1_onkey.
 
+config INPUT_RAPUYAMA_E72_VIBRA
+	tristate "Nokia E72 gazoo vibra"
+	depends on RAPUYAMA_WATCHDOG
+	select INPUT_FF_MEMLESS
+	help
+	  Vibra motor of the Nokia E72 on the gazoo pmic (force feedback and
+	  a sysfs pulse attribute).
+
 endif
