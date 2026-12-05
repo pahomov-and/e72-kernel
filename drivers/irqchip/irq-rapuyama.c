@@ -517,7 +517,17 @@ static int __init rapuyama_intc_of_init(struct device_node *node,
  * works even if the aggregate main line gets masked.
  */
 #define SEC_SVC_DELAY_MS	3000
-#define SEC_POLL_MS		10
+/*
+ * the 10 ms ack poll wakes the cpu 100 times a second and defeats the
+ * one-shot tick. The E72 resets came from PA_SWD (secure_wdt.c bridge), not
+ * from this IPC; 0 = arm the lines once and stop polling (to be tested).
+ * Note: +0x0c is the enable state (it equals what was written to +0x10 in
+ * test11, also after the ~0 write to +0x14 left +0x18 untouched), so the
+ * "en" read from +0x18 at init is not Symbian's enabled set.
+ */
+static unsigned int sec_poll_ms = 10;
+module_param(sec_poll_ms, uint, 0644);
+MODULE_PARM_DESC(sec_poll_ms, "secondary bank ack poll interval in ms, 0 = off");
 
 static void rapuyama_sec_work_fn(struct work_struct *w)
 {
@@ -544,7 +554,8 @@ static void rapuyama_sec_work_fn(struct work_struct *w)
 			writel_relaxed(pend, bank + 0x20);	/* ack */
 	}
 
-	schedule_delayed_work(&sec_work, msecs_to_jiffies(SEC_POLL_MS));
+	if (READ_ONCE(sec_poll_ms))
+		schedule_delayed_work(&sec_work, msecs_to_jiffies(sec_poll_ms));
 }
 
 static int __init rapuyama_sec_service_start(void)
