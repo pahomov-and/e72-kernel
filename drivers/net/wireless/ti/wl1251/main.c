@@ -301,6 +301,8 @@ out_sleep:
 
 out:
 	mutex_unlock(&wl->mutex);
+	if (wl->if_ops->irq_done)
+		wl->if_ops->irq_done(wl);
 }
 
 static int wl1251_join(struct wl1251 *wl, u8 bss_type, u8 channel,

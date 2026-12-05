@@ -253,6 +253,8 @@ struct wl1251_if_operations {
 	void (*reset)(struct wl1251 *wl);
 	void (*enable_irq)(struct wl1251 *wl);
 	void (*disable_irq)(struct wl1251 *wl);
+	/* optional: irq_work is done, a level irq masked by the isr may come back */
+	void (*irq_done)(struct wl1251 *wl);
 };
 
 struct wl1251 {
