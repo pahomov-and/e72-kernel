@@ -1,0 +1,135 @@
+/*
+ * Nokia E72 (RM-530, fw 091.004), first bring-up. Same RapuYama SoC family
+ * and Symbian 9.3 as the E5-00, so this starts from e5.dts and changes only
+ * what is known to differ:
+ *
+ *  - RAM: the E72 has 128 MB (0x10000000..0x17ffffff), the E5 256 MB. Every
+ *    E5 address above 0x18000000 (ramcon 0x1f000000, isah 0x1f0f1000,
+ *    symbian-top 0x1fb60000, superpage 0x1fd00000) does not exist here; the
+ *    E5 build wrote its log and handoff block into nothing and the kernel was
+ *    told RAM up to 0x20000000 -> instant reset after the handoff, empty
+ *    klog. Everything moves down by 0x08000000 (kernel built with
+ *    CONFIG_RAPUYAMA_RAM_TOP=0x18000000, loader LinuxE72 with
+ *    RB_LOGPHYS=0x17000000, log reader e72logs).
+ *  - Linux RAM stops at the ram log (0x17000000): the top 16 MB stay
+ *    untouched until the E72's own top-of-RAM layout (superpage, modem shm)
+ *    has been measured (ptdump). Costs RAM, removes guesswork.
+ *  - only the blocks every RapuYama shares are kept (l2c, intc, the E5 tick
+ *    timer, usb gadget, watchdog). Keypad, card slot, wlan, battery and
+ *    lights are E5 board parts and are removed until checked on the E72.
+ *  - display: kept. RFBI/DISPC read back exactly the E5 values on the E72
+ *    under linux (RFBI CONTROL 4, CONFIG0 0x00100460, cycles 8/8/8, DISPC
+ *    CONTROL 0x8b08), same 320x240 DCS command-mode setup. needs the cgc.
+ *  - no PA_SWD bridge (e6.swd=1), no idle WFI (nohlt), full log level.
+ *  - scatter boot: the E72 never had a free contiguous 16/32 MB block
+ *    ("no free ram block -4"), so LinuxE72 loads Image+dtb into single 4 kb
+ *    pages and tramp_scatter.S copies them to 0x11600000 with the mmu off.
+ *    The kernel sits at the bottom of Linux RAM, all of 0x11600000..
+ *    0x17000000 is Linux's, lowmem reclaim is not needed (e6.lowmem=0).
+ */
+/include/ "e5.dts"
+
+/ {
+	compatible = "nokia,e72", "nokia,rapuyama";
+	model = "Nokia E72 RM-530 (RapuYama)";
+
+	chosen {
+		bootargs = "earlycon=ramcon,0x17000000 keep_bootcon console=ttyNULL loglevel=8 ignore_loglevel panic=10 nohlt e6.idle=1 clk_ignore_unused pd_ignore_unused cma=0 e6.usbsh e6.nogui e6.swd=1 e6.lowmem=0 e6.root=/dev/mmcblk0p2 g_cdc.host_addr=02:e7:20:00:00:01 g_cdc.dev_addr=02:e7:20:00:00:02";
+	};
+
+	/delete-node/ memory@11600000;
+	memory@11600000 {
+		device_type = "memory";
+		reg = <0x11600000 0x05a00000>;	/* .. 0x17000000 */
+	};
+
+	reserved-memory {
+		/delete-node/ ramcon@1f000000;
+		/delete-node/ symbian-top@1fb60000;
+	};
+
+	soc {
+	};
+};
+
+/* E72 keyboard: 8 rows x 7 columns, pins and scan table from ekeyb.dll's data
+ * (c8009a28 / c8009a68), 8 keys checked on the phone 2026-11-18.
+ * side keys (checked 2026-12-04, were F1/F3/F8): volume up 4,3, volume down
+ * 5,6, voice key 7,6 (KEY_VOICECOMMAND) */
+&{/soc/keypad@20031900} {
+	nokia,row-gpios = /bits/ 8 <26 119 35 24 120 121 38 36>;
+	nokia,col-gpios = /bits/ 8 <61 60 59 58 62 57 56>;
+	linux,keymap = <0x00000010 0x00010011 0x00020012 0x00030013 0x00040014 0x00050015 0x00060016 0x0100001e 0x0101001f 0x01020020 0x01030021 0x01040022 0x01050023 0x01060024 0x0200002c 0x0201002d 0x0202002e 0x0203002f 0x02040030 0x02050031 0x02060032 0x03000017 0x03010018 0x03020019 0x0303001d 0x03040028 0x03050001 0x0306000f 0x04000025 0x04010026 0x0402000e 0x04030073 0x0404002a 0x0405003c 0x04060038 0x05000033 0x05010034 0x0502001c 0x0503007d 0x0504006b 0x05050027 0x05060072 0x06000064 0x06010039 0x0602003e 0x0603003f 0x06040040 0x06050041 0x06060061 0x07000067 0x0701006c 0x07020069 0x0703006a 0x0704001c 0x07060246>;
+};
+
+/* gazoo adc battery with the E72 calibration (rapuyama-battery.c e72_cal) */
+&{/soc/battery} {
+	compatible = "nokia,rapuyama-e72-battery";
+	nokia,charger = <&charger>;
+};
+
+/* charging: isasw hs i2c port 3 (same port table, pads and clock setup as the
+ * E6, isasw 0xc63efc18), N3301 bq24151 at 0x6b, R3367 68 mOhm, OTG strapped
+ * low. isasw programs 4.16 V, 550 mA (usb host), 500 mA input, 150 mA
+ * termination, 3.4 V weak battery and never writes the safety register.
+ * 4.1 V here stays below the firmware's own limit. the driver only charges
+ * from an enumerated 500 mA usb host and at 5..40 C */
+&{/soc} {
+	/* vibra motor M2000 on gazoo VibraP/VibraN (rapuyama-e72-vibra.c):
+	 * force feedback input device and .../soc:vibra/pulse_ms. inferred
+	 * from the isasw production test, not yet run on the device */
+	vibra {
+		compatible = "nokia,rapuyama-e72-vibra";
+	};
+
+	i2c3: i2c@20032500 {
+		compatible = "nokia,rapuyama-hs-i2c";
+		reg = <0x20032500 0x80>, <0x20033000 0x100>,
+		      <0x20031a00 0x40>, <0x2003264c 0x4>;
+		clocks = <&cgc 0x13>;
+		clock-names = "ick";
+		clock-frequency = <100000>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		charger: charger@6b {
+			compatible = "ti,bq24151";
+			reg = <0x6b>;
+			monitored-battery = <&{/soc/battery}>;
+			ti,usb-charger-detection = <&{/soc/battery/usb}>;
+			ti,current-limit = <500>;
+			ti,weak-battery-voltage = <3400>;
+			ti,battery-regulation-voltage = <4100>;
+			ti,charge-current = <550>;
+			ti,termination-current = <150>;
+			ti,resistor-sense = <68>;
+		};
+
+		/* ambient light sensor N1100 TSL2563 (isasw sensor_srv.c talks
+		 * to 0x29 with the tsl256x commands). polled iio device,
+		 * in_illuminance0_input. its supply VAUX2 is left as symbian
+		 * set it. not yet run on the device */
+		light-sensor@29 {
+			compatible = "amstaos,tsl2563";
+			reg = <0x29>;
+		};
+	};
+};
+
+/* i2c0.dll bus (same block as the E6, e6.dts): the optical navi sensor, an
+ * Avago ADBS-A320 at 0x33 (ofn.dll, docs/symbian-drivers.md): RESET gpio 14,
+ * SHUTDOWN gpio 13, MOTION gpio 15. no client node yet: e72shell drives it
+ * from userspace over /dev/i2c-0. probably also the accelerometer and the
+ * magnetometer (addresses unknown) */
+&{/soc} {
+	i2c0: i2c@20032200 {
+		compatible = "nokia,rapuyama-i2c";
+		reg = <0x20032200 0x40>;
+		interrupts = <150>;
+		clocks = <&cgc 0x11>;
+		clock-names = "fck";
+		clock-frequency = <100000>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+	};
+};

@@ -22,6 +22,7 @@ subdir-y += microchip
 subdir-y += moxa
 subdir-y += nspire
 subdir-y += nuvoton
+subdir-y += nokia
 subdir-y += nvidia
 subdir-y += nxp
 subdir-y += qcom
