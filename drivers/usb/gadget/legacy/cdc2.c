@@ -130,7 +130,9 @@ static struct usb_configuration cdc_config_driver = {
 	.label			= "CDC Composite (ECM + ACM)",
 	.bConfigurationValue	= 1,
 	/* .iConfiguration = DYNAMIC */
-	.bmAttributes		= USB_CONFIG_ATT_SELFPOWER,
+	/* bus powered: the phone asks the host for CONFIG_USB_GADGET_VBUS_DRAW
+	 * (500 mA) and the bq2415x only charges with that budget granted */
+	.bmAttributes		= 0,
 };
 
 /*-------------------------------------------------------------------------*/
