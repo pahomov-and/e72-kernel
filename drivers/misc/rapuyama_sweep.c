@@ -16,6 +16,7 @@
  */
 
 #include <linux/io.h>
+#include <linux/rapuyama_mem.h>
 #include <linux/init.h>
 #include <linux/kernel.h>
 #include <linux/moduleparam.h>
@@ -34,7 +35,7 @@ module_param(go, int, 0644);
 #define CGC_PHYS	0x20032f00u
 #define CGC_SET		0x4
 #define CGC_CLR		0x8
-#define ST_PHYS		0x1f0c0000u
+#define ST_PHYS		RY_TOP(0x1f0c0000u)
 #define ST_MAGIC	0x53575032u	/* 'SWP2' */
 #define SWEEP_WIN	300		/* survive this many s with a gate off = found */
 

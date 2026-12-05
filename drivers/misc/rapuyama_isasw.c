@@ -4,6 +4,7 @@
 */
 
 #include <linux/delay.h>
+#include <linux/rapuyama_mem.h>
 #include <linux/io.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
@@ -53,7 +54,7 @@ static int isasw_sched;
 module_param(isasw_sched, int, 0644);
 
 /* the isah handoff block the booter leaves for us (same as mach-rapuyama) */
-#define ISAH_PHYS	0x1f0f1000u
+#define ISAH_PHYS	RY_TOP(0x1f0f1000u)
 #define ISAH_SIZE	0x5000
 #define ISAH_MAGIC	0x48415349
 #define ISAH_TTBR0	2	/* word index */
@@ -72,7 +73,7 @@ module_param(isasw_sched, int, 0644);
 
 /* guest scheduler state in its ram (c6800000 = phys 0x1f8b0000), readable from
  * linux directly without a context switch. cb[1] uses exactly these two bytes */
-#define GUEST_RAM_PHYS	0x1f8b0000u
+#define GUEST_RAM_PHYS	RY_TOP(0x1f8b0000u)
 #define GUEST_RAM_SIZE	0x30000
 #define G_PENDING	0x1b2e1		/* byte: non-zero = a task needs scheduling */
 #define G_CURTASK	0x1b2e2		/* byte: current task id (0x30 = idle) */

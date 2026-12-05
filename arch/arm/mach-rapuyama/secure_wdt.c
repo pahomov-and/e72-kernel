@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /* PA_SWD command 0x1f, normally sent by ISASW every timeout, 30s (E6, E5) */
 #include <linux/init.h>
+#include <linux/rapuyama_mem.h>
 #include <linux/io.h>
 #include <linux/kernel.h>
 #include <linux/memblock.h>
@@ -17,7 +18,7 @@
 
 #include "lowmem.h"
 
-#define ISAH_PHYS	0x1f0f1000
+#define ISAH_PHYS	RY_TOP(0x1f0f1000)
 #define ISAH_MAGIC	0x48415349
 #define ISAH_L1		0x400		/* word offset of the kernel L1 copy */
 #define GUEST_VIRT	0xc6800000
@@ -45,7 +46,7 @@ struct swd_fw {
 static const struct swd_fw swd_fws[] = {
 	{	/* E6: the values of the original E6-only bridge */
 		.compat = "nokia,e6", .name = "E6", .isah_ver = 1,
-		.guest_phys = 0x1f8b0000, .guest_size = 0x30000,
+		.guest_phys = RY_TOP(0x1f8b0000), .guest_size = 0x30000,
 		.guest_end = 0xc6c4c000,
 		.sig_off = { 0x61abe, 0x619b8, 0x62b38 },
 		.sig = { 0x4605b570, 0x4606b5f8, 0x4605b5fe },
@@ -55,7 +56,7 @@ static const struct swd_fw swd_fws[] = {
 	},
 	{	/* E5 fw 101.003, dump1 + run 4 (e5bot3 v2 isah) */
 		.compat = "nokia,e5", .name = "E5 fw 101.003", .isah_ver = 2,
-		.guest_phys = 0x1fd50000, .guest_size = 0x36000,
+		.guest_phys = RY_TOP(0x1fd50000), .guest_size = 0x36000,
 		.guest_end = 0xc6a80000,
 		.sig_off = { 0x69442, 0x6933c, 0x6a2ee },
 		.sig = { 0x4605b570, 0x4606b5f8, 0x4605b5fe },
@@ -68,7 +69,7 @@ static const struct swd_fw swd_fws[] = {
 		 * run on the phone with the bridge ticking (pat_ptr = the 101.003
 		 * value -0xf0) */
 		.compat = "nokia,e5", .name = "E5 fw 071.003", .isah_ver = 2,
-		.guest_phys = 0x1fd50000, .guest_size = 0x36000,
+		.guest_phys = RY_TOP(0x1fd50000), .guest_size = 0x36000,
 		.guest_end = 0xc6a80000,
 		.sig_off = { 0x6629e, 0x66198, 0x6714a },
 		.sig = { 0x4605b570, 0x4606b5f8, 0x4605b5fe },

@@ -17,3 +17,11 @@ config ARCH_RAPUYAMA
 	  Support for the Nokia RapuYama application ASIC (ARM1176JZF-S)
 	  used in the Symbian^3 phones N8, E6, E7 and C7. The i2c block is
 	  the TI OMAP one (omap2420 layout), so it uses i2c-omap.
+config RAPUYAMA_RAM_TOP
+	hex "End of RAM (phys) of the target phone"
+	depends on ARCH_RAPUYAMA
+	default 0x20000000
+	help
+	  0x20000000 for the 256 MB phones (E5, E6, N8), 0x18000000 for the
+	  128 MB Nokia E72 (RM-530). The fixed top-of-RAM addresses (ramcon,
+	  isah handoff block, modem shm) move with it, see rapuyama_mem.h.

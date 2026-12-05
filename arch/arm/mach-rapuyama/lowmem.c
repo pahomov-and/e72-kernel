@@ -32,6 +32,7 @@
  * pass reads ~36 MB, far more than the 256 KB L2, so nothing stays cached.
  */
 #include <linux/bitmap.h>
+#include <linux/rapuyama_mem.h>
 #include <linux/export.h>
 #include <linux/init.h>
 #include <linux/io.h>
@@ -46,9 +47,9 @@
 #include "lowmem.h"
 
 #define RY_RAM_LO	0x11600000	/* below: modem-run code, see e6.dts */
-#define RY_RAM_HI	0x20000000
+#define RY_RAM_HI	RY_RAM_TOP
 #define RY_NPG		((RY_RAM_HI - RY_RAM_LO) >> PAGE_SHIFT)
-#define RY_ISAH_PHYS	0x1f0f1000
+#define RY_ISAH_PHYS	RY_TOP(0x1f0f1000)
 #define RY_ISAH_MAGIC	0x48415349
 #define RY_ISAH_L1	0x1000		/* byte offset of the kernel L1 copy */
 #define RY_SYM_L1	0x10000000	/* symbian ttbr1 without an isah block */
@@ -124,7 +125,7 @@ static int __init ry_cls(phys_addr_t pa)
 		return 0;
 	if (pa < ry_kbase)
 		return 1;
-	if (pa < 0x1fb60000)	/* symbian-top in e5.dts */
+	if (pa < RY_TOP(0x1fb60000))	/* symbian-top in e5.dts */
 		return 2;
 	return 3;
 }

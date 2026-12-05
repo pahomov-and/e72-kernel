@@ -38,6 +38,7 @@
  */
 
 #include <linux/delay.h>
+#include <linux/rapuyama_mem.h>
 #include <linux/io.h>
 #include <linux/moduleparam.h>
 #include <linux/init.h>
@@ -123,7 +124,7 @@ module_param(em_scan, uint, 0644);
  */
 static unsigned int em_sweep;
 module_param(em_sweep, uint, 0644);
-#define SWEEP_PHYS	0x1f0f0000u
+#define SWEEP_PHYS	RY_TOP(0x1f0f0000u)
 #define SWEEP_MAGIC	0x454d5357u	/* 'EMSW' */
 
 /* physical bases */
@@ -153,7 +154,7 @@ module_param(em_sweep, uint, 0644);
 
 #define HWSEM_PHYS	0x20040204u	/* hw semaphore 0, c6040200 + 4 */
 #define SYSRST_PHYS	0x20033018u	/* hw_reset_reason_get reads this */
-#define GUEST_PHYS	0x1f8b0000u	/* modem sw data, c6800000 */
+#define GUEST_PHYS	RY_TOP(0x1f8b0000u)	/* modem sw data, c6800000 */
 #define GUEST_SIZE	0x44d000
 #define G_WDON		0x266d4		/* c68266d4: asic wd enabled */
 #define G_RST		0x0187c		/* c680187c: [1] reset reason, [2] loop count */
@@ -489,7 +490,7 @@ static int __init rapuyama_keepalive_init(void)
 		 * read the real routing header [0,1,2,6,7,8] + find the channel */
 		static const struct { u32 phys, size; } rgn[] = {
 			{ GUEST_PHYS, GUEST_SIZE },
-			{ 0x1ffe0000u, 0x20000u },
+			{ RY_TOP(0x1ffe0000u), 0x20000u },
 		};
 		unsigned int r, off, hits = 0;
 

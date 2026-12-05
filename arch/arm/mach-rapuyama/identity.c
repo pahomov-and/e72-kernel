@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Private, one-shot factory identity handoff. Never log the value. */
 #include <linux/init.h>
+#include <linux/rapuyama_mem.h>
 #include <linux/io.h>
 #include <linux/fs.h>
 #include <linux/miscdevice.h>
@@ -52,7 +53,7 @@ static int __init rapuyama_identity_init(void)
 	void *slot;
 	int result;
 	if (!of_machine_is_compatible("nokia,rapuyama")) return 0;
-	handoff = memremap(0x1f0f1000, PAGE_SIZE, MEMREMAP_WB);
+	handoff = memremap(RY_TOP(0x1f0f1000), PAGE_SIZE, MEMREMAP_WB);
 	if (!handoff) return 0;
 	slot = (unsigned char *)handoff + E6_ID_OFFSET;
 	memcpy(packet, slot, sizeof(packet));

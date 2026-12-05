@@ -12,6 +12,7 @@
  */
 
 #include <linux/init.h>
+#include <linux/rapuyama_mem.h>
 #include <linux/debugfs.h>
 #include <linux/fs.h>
 #include <linux/io.h>
@@ -58,7 +59,7 @@
  * mapped a second time here so the stuck-kernel dump below can write into it
  * directly, without printk and console_sem
  */
-#define RY_RAMCON_PHYS	0x1f000000
+#define RY_RAMCON_PHYS	RY_TOP(0x1f000000)
 #define RY_RAMCON_VIRT	0xf8100000
 #define RY_RAMCON_MAGIC	0x474c3645u	/* 'E6LG', same layout as rapuyama_earlycon */
 #define RY_RAMCON_SIZE	0xf0000u
@@ -613,8 +614,8 @@ static const struct {
 } rapuyama_shm[] = {
 	{ 0x11525000, 0x2000 },
 	{ 0x10480000, 0x40c000 },
-	{ 0x1f8b0000, 0x44d000 },
-	{ 0x1ffe0000, 0x20000 },
+	{ RY_TOP(0x1f8b0000), 0x44d000 },
+	{ RY_TOP(0x1ffe0000), 0x20000 },
 };
 
 #define RY_SHM_PERIOD (2 * HZ)
@@ -745,7 +746,7 @@ late_initcall(rapuyama_shm_init);
  * hook addresses + the symbian mmu state they ran under. only logged for now,
  * hosting the hooks needs to know what they are first
  */
-#define RY_ISAH_PHYS	0x1f0f1000	/* between ramcon and the flight recorder */
+#define RY_ISAH_PHYS	RY_TOP(0x1f0f1000)	/* between ramcon and the flight recorder */
 #define RY_ISAH_SIZE	0x5000
 #define RY_ISAH_L1	0x400		/* word index of the 16 kb L1 copy */
 #define RY_ISAH_MAGIC	0x48415349

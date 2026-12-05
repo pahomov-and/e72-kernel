@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <linux/capability.h>
+#include <linux/rapuyama_mem.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/ioport.h>
@@ -34,12 +35,12 @@ struct mdi_layout {
 	u32 swd_stack, swd_stack_size;
 };
 static const struct mdi_layout mdi_layouts[] = {
-	{ "nokia,e6", 0x1f8b0000, 0xc6800000, 0x44d000,
+	{ "nokia,e6", RY_TOP(0x1f8b0000), 0xc6800000, 0x44d000,
 	  0x10140000, 0x90c00000, 0xbf000, 0xf8000, 0x6000 },
 	/* E5 fw 101.003: ISASW data pa 0x1fd50000 (va c6800000, 2.5 MB); DSP
 	 * buffers pa 0x10140000 = Symbian va cb500000 (512 KB, the rest of that
 	 * MB is other memory); PA_SWD stack sp c68d7e6c */
-	{ "nokia,e5", 0x1fd50000, 0xc6800000, 0x280000,
+	{ "nokia,e5", RY_TOP(0x1fd50000), 0xc6800000, 0x280000,
 	  0x10140000, 0xcb500000, 0x80000, 0xd2000, 0x6000 },
 };
 static const struct mdi_layout *L;
