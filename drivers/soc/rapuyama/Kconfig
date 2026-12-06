@@ -34,6 +34,17 @@ config RAPUYAMA_E5_DISPLAY
 
 	  If unsure, say N.
 
+config RAPUYAMA_ACODEC_CLOCK
+	tristate "Nokia RapuYama ACodec clock holder (modem audio path)"
+	depends on ARCH_RAPUYAMA && OF && COMMON_CLK
+	help
+	  Keeps the audio codec interface clock (CGC EHwClkACodec) on while
+	  bound, for the modem firmware's audio path when the firmware runs
+	  as a userspace runtime. Load the module before audio, unload it to
+	  switch the clock off.
+
+	  If unsure, say N.
+
 config SOC_RAPUYAMA_MDI
 	tristate "Nokia E5/E6 MCU to DSP MDI descriptor transport"
 	depends on ARCH_RAPUYAMA && OF
