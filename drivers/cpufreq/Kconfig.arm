@@ -161,6 +161,17 @@ config ARM_QCOM_CPUFREQ_HW
 	  The driver implements the cpufreq interface for this HW engine.
 	  Say Y if you want to support CPUFreq HW.
 
+config ARM_RAPUYAMA_CPUFREQ
+	tristate "Nokia RapuYama (E72, E5) CPU frequency scaling"
+	depends on ARCH_RAPUYAMA || COMPILE_TEST
+	help
+	  192, 450 and 597 MHz with the switch sequence of Symbian's
+	  power_resources (PLL0 and the 192 MHz source). The frequency is not
+	  changed at probe; use the userspace governor as the default to keep
+	  the one Symbian chose.
+
+	  If in doubt, say N.
+
 config ARM_RASPBERRYPI_CPUFREQ
 	tristate "Raspberry Pi cpufreq support"
 	depends on CLK_RASPBERRYPI || COMPILE_TEST
