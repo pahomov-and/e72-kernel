@@ -22,6 +22,7 @@
 #include <linux/wait.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
+#include <linux/dma-mapping.h>
 #include <sound/core.h>
 #include <sound/control.h>
 #include <sound/pcm.h>
@@ -55,6 +56,16 @@ module_param_array(pcm_notify, int, NULL, 0444);
 MODULE_PARM_DESC(pcm_notify, "Break capture when PCM format/rate/channels changes.");
 module_param_array(timer_source, charp, NULL, 0444);
 MODULE_PARM_DESC(timer_source, "Sound card name or number and device/subdevice number of timer to be used. Empty string for jiffies timer [default].");
+
+/*
+ * Nokia E72 (ARM1176, aliasing VIPT data cache): with vmalloc buffers an mmap client and the
+ * kernel see the same pages through different cache colours, so a reader can get stale samples
+ * (the E6 port saw old audio mixed into new data through dmix). Coherent (uncached) DMA buffers
+ * avoid that; the E6 runtime's snd-aloop had the same option.
+ */
+static bool coherent_buffers;
+module_param(coherent_buffers, bool, 0444);
+MODULE_PARM_DESC(coherent_buffers, "Coherent DMA buffers instead of vmalloc ones (for cache-aliasing CPUs).");
 
 #define NO_PITCH 100000
 
@@ -1364,7 +1375,10 @@ static int loopback_pcm_new(struct loopback *loopback,
 		return err;
 	snd_pcm_set_ops(pcm, SNDRV_PCM_STREAM_PLAYBACK, &loopback_pcm_ops);
 	snd_pcm_set_ops(pcm, SNDRV_PCM_STREAM_CAPTURE, &loopback_pcm_ops);
-	snd_pcm_set_managed_buffer_all(pcm, SNDRV_DMA_TYPE_VMALLOC, NULL, 0, 0);
+	if (coherent_buffers)
+		snd_pcm_set_managed_buffer_all(pcm, SNDRV_DMA_TYPE_DEV, loopback->card->dev, 0, 0);
+	else
+		snd_pcm_set_managed_buffer_all(pcm, SNDRV_DMA_TYPE_VMALLOC, NULL, 0, 0);
 
 	pcm->private_data = loopback;
 	pcm->info_flags = 0;
@@ -1800,6 +1814,11 @@ static int loopback_probe(struct platform_device *devptr)
 				sizeof(struct loopback), &card);
 	if (err < 0)
 		return err;
+	if (coherent_buffers) {
+		err = dma_coerce_mask_and_coherent(&devptr->dev, DMA_BIT_MASK(32));
+		if (err < 0)
+			return err;
+	}
 	loopback = card->private_data;
 
 	if (pcm_substreams[dev] < 1)
