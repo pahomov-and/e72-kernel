@@ -57,6 +57,7 @@
 #define ADC_BTEMP	2
 #define ADC_VCHAR	9
 #define VCHAR_MIN	50	/* raw, a charger is in */
+#define RY_USB_DEFAULT_MA 500	/* charger in, no USB budget (wall charger, USB off since boot) */
 #define VBAT_SAMPLES	4
 
 #define IBAT_DEV	2
@@ -286,6 +287,7 @@ struct ry_bat {
 	int settle;	/* polls left in which % follows both ways */
 	int pct, hold;
 	int low;	/* polls in a row below cal->off_mv */
+	int end_pct, start_pct;	/* charge limit (bq2415x stops at end, starts again at or below start) */
 };
 
 
@@ -412,6 +414,12 @@ static int ry_bat_get(struct power_supply *psy, enum power_supply_property psp,
 	case POWER_SUPPLY_PROP_TEMP:
 		ret = ry_bat_temp(&val->intval);
 		break;
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+		val->intval = ((struct ry_bat *)power_supply_get_drvdata(psy))->end_pct;
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
+		val->intval = ((struct ry_bat *)power_supply_get_drvdata(psy))->start_pct;
+		break;
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
 		if (!cal->ibat)
 			return -EINVAL;
@@ -430,8 +438,45 @@ static const enum power_supply_property ry_bat_props[] = {
 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
 	POWER_SUPPLY_PROP_CAPACITY,
 	POWER_SUPPLY_PROP_TEMP,
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD,
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
 	POWER_SUPPLY_PROP_CURRENT_NOW,	/* last: left out without cal->ibat */
 };
+
+/*
+ * Charge limit, to age the Li-ion cell less: charge only up to end_pct (100 = no limit), start again
+ * at or below start_pct. The charger (bq2415x_battery_allows_charge) reads both from here.
+ */
+static int ry_bat_set(struct power_supply *psy, enum power_supply_property psp,
+		      const union power_supply_propval *val)
+{
+	struct ry_bat *rb = power_supply_get_drvdata(psy);
+
+	switch (psp) {
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+		if (val->intval < 50 || val->intval > 100)
+			return -EINVAL;
+		rb->end_pct = val->intval;
+		if (rb->start_pct >= rb->end_pct)
+			rb->start_pct = rb->end_pct - 5;
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
+		if (val->intval < 0 || val->intval >= rb->end_pct)
+			return -EINVAL;
+		rb->start_pct = val->intval;
+		break;
+	default:
+		return -EINVAL;
+	}
+	power_supply_changed(psy);
+	return 0;
+}
+
+static int ry_bat_writeable(struct power_supply *psy, enum power_supply_property psp)
+{
+	return psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD ||
+	       psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD;
+}
 
 static struct power_supply_desc ry_bat_desc = {
 	.name = "battery",
@@ -439,13 +484,25 @@ static struct power_supply_desc ry_bat_desc = {
 	.properties = ry_bat_props,
 	.num_properties = ARRAY_SIZE(ry_bat_props),
 	.get_property = ry_bat_get,
+	.set_property = ry_bat_set,
+	.property_is_writeable = ry_bat_writeable,
 };
 
 static int ry_usb_get(struct power_supply *psy, enum power_supply_property psp,
 		      union power_supply_propval *val)
 {
 	if (psp == POWER_SUPPLY_PROP_CURRENT_MAX) {
-		val->intval = ry_bat_charger() ? rapuyama_usb_current_ma() * 1000 : 0;
+		unsigned int ma = rapuyama_usb_current_ma();
+
+		/*
+		 * The gadget's budget is only known after a host enumerated us. A wall charger never
+		 * does, and without a cable at boot the USB block stays off (no gadget at all): 0 mA
+		 * made bq2415x switch charging off (E72, 2026-12-06: no charging on a wall charger,
+		 * Symbian charges). Without a budget, allow the plain USB port limit.
+		 */
+		if (ry_bat_charger() && !ma)
+			ma = RY_USB_DEFAULT_MA;
+		val->intval = ry_bat_charger() ? ma * 1000 : 0;
 		return 0;
 	}
 	if (psp != POWER_SUPPLY_PROP_ONLINE)
@@ -487,6 +544,8 @@ static int ry_bat_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret, "no pmic adc\n");
 	rb->charger = ry_bat_charger();
+	rb->end_pct = 100;
+	rb->start_pct = 95;
 	rb->mv16 = mv * 16;
 	rb->ocv16 = mv * 16;
 	rb->pct = ry_bat_capacity(mv);
