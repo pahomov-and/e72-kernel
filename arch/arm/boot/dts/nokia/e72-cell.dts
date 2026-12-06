@@ -31,5 +31,12 @@
 			reg = <0x20038300 0x30>;
 			interrupts = <177>, <178>, <179>, <180>, <181>, <182>;
 		};
+
+		/* modem audio path: EHwClkACodec (CGC resource 0x22) held on while the
+		 * rapuyama-acodec-clock module is loaded (acodec-clock.c) */
+		acodec-clock {
+			compatible = "nokia,rapuyama-acodec-clock";
+			clocks = <&cgc 0x22>;
+		};
 	};
 };

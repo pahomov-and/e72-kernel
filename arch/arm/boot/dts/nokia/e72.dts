@@ -55,8 +55,19 @@
 		 * 0x20032604 = 0x1188, 0x20033090 = 0x229 (bit 0x10 clear: not on the 192 MHz source),
 		 * 0x20033100 = 0x10a (bit 0x80 clear: PLL0 powered), 0x200331f0 = 0xb (bit 3: locked) - the
 		 * E5's registers and values */
+		/* Disabled (2026-12-06): switching PLL0 450 -> 597 MHz alone made the modem lose the network
+		 * within 2-3.5 min (two boots; without the switch, at Symbian's 450 MHz, it held for hours).
+		 * Symbian's DVFS changes more than PLL0; enable again once the full transition is done. */
 		cpu-clock@20032600 {
 			compatible = "nokia,rapuyama-e5-cpu-clock";
+			reg = <0x20032600 0x10>, <0x20033000 0x200>;
+			status = "disabled";
+		};
+
+		/* CPU frequency scaling at run time (drivers/cpufreq/rapuyama-cpufreq.c): the same registers,
+		 * nothing switched at probe (default governor userspace) */
+		cpufreq@20032600 {
+			compatible = "nokia,rapuyama-cpufreq";
 			reg = <0x20032600 0x10>, <0x20033000 0x200>;
 		};
 	};
@@ -129,8 +140,11 @@
 /* i2c0.dll bus (same block as the E6, e6.dts): the optical navi sensor, an
  * Avago ADBS-A320 at 0x33 (ofn.dll, docs/symbian-drivers.md): RESET gpio 14,
  * SHUTDOWN gpio 13, MOTION gpio 15. no client node yet: e72shell drives it
- * from userspace over /dev/i2c-0. probably also the accelerometer and the
- * magnetometer (addresses unknown) */
+ * from userspace over /dev/i2c-0. Also on this bus (found by reading the ID
+ * registers, 2026-12-06): the LIS302DL accelerometer at 0x1d (WHO_AM_I 0x3b)
+ * and the AK8974 magnetometer at 0x0f (WIA 0x48). Both are already powered
+ * (VAUX2 / VAUX1 left on by Symbian); no interrupt lines yet, the drivers
+ * poll. */
 &{/soc} {
 	i2c0: i2c@20032200 {
 		compatible = "nokia,rapuyama-i2c";
@@ -141,5 +155,15 @@
 		clock-frequency = <100000>;
 		#address-cells = <1>;
 		#size-cells = <0>;
+
+		accelerometer@1d {
+			compatible = "st,lis302dl";
+			reg = <0x1d>;
+		};
+
+		magnetometer@f {
+			compatible = "asahi-kasei,ak8974";
+			reg = <0x0f>;
+		};
 	};
 };
