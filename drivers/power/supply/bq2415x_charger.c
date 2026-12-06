@@ -719,6 +719,22 @@ static bool bq2415x_battery_allows_charge(struct bq2415x_device *bq)
 		low += 20;
 		high -= 20;
 	}
+	/* the battery's charge limit (rapuyama-battery: charge_control_*_threshold, 100 = none): stop at
+	 * the end threshold, start again at or below the start one */
+	{
+		union power_supply_propval cap, end, start;
+
+		if (!power_supply_get_property(bq->battery, POWER_SUPPLY_PROP_CAPACITY, &cap) &&
+		    !power_supply_get_property(bq->battery, POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD, &end) &&
+		    end.intval < 100) {
+			if (bq->mode != BQ2415X_MODE_OFF && cap.intval >= end.intval)
+				return false;
+			if (bq->mode == BQ2415X_MODE_OFF &&
+			    !power_supply_get_property(bq->battery, POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD, &start) &&
+			    cap.intval > start.intval)
+				return false;
+		}
+	}
 	return temp.intval >= low && temp.intval <= high &&
 	       voltage.intval >= 2500000 && voltage.intval <= 4250000;
 }
@@ -812,6 +828,16 @@ static int bq2415x_set_mode(struct bq2415x_device *bq, enum bq2415x_mode mode)
 		break;
 	}
 
+	if (ret < 0)
+		return ret;
+
+	/*
+	 * High impedance mode disconnects the input: charging never starts with it set. Nothing
+	 * in this driver cleared it, and the Nokia E72 boots with it set when Symbian handed over
+	 * without a charger (2026-12-06: host mode, 500 mA, "Not charging", HZ = 1).
+	 */
+	if (charger)
+		ret = bq2415x_exec_command(bq, BQ2415X_HIGH_IMPEDANCE_DISABLE);
 	if (ret < 0)
 		return ret;
 
