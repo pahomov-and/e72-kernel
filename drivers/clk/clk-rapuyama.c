@@ -162,6 +162,15 @@ struct ry_clk {
 
 static DEFINE_SPINLOCK(ry_cgc_lock);
 
+/*
+ * Users of each hw gate. A gate can belong to more than one resource: gate
+ * 0x28 is EHwClkACodec (res 0x22) and part of the E5 GDMA's res 0x3a, which
+ * the display DMA switches on and off around every transfer. Without a count
+ * the GDMA turned the audio codec clock off under the modem's audio path
+ * (E72, 2026-12-06: cgc+0x1b0 bit 3 cleared within ms of an enable).
+ */
+static u8 ry_gate_users[RY_GATE_MAX];
+
 #define to_ry_clk(_hw) container_of(_hw, struct ry_clk, hw)
 
 static bool ry_gate_known(struct ry_clk *c, u8 g)
@@ -192,13 +201,16 @@ static int ry_clk_enable(struct clk_hw *hw)
 
 	for (i = 0; i < 3; i++) {
 		u8 g = c->res->gate[i];
+		bool first;
 
 		if (!ry_gate_known(c, g))
 			continue;
 		spin_lock_irqsave(&ry_cgc_lock, flags);
-		ry_gate_write(c, g, true);
+		first = !ry_gate_users[g]++;
+		if (first)
+			ry_gate_write(c, g, true);
 		spin_unlock_irqrestore(&ry_cgc_lock, flags);
-		if (ry_gates[g].settle)
+		if (first && ry_gates[g].settle)
 			udelay(500);
 	}
 	return 0;
@@ -211,9 +223,14 @@ static void ry_clk_disable(struct clk_hw *hw)
 	int i;
 
 	spin_lock_irqsave(&ry_cgc_lock, flags);
-	for (i = 2; i >= 0; i--)
-		if (ry_gate_known(c, c->res->gate[i]))
-			ry_gate_write(c, c->res->gate[i], false);
+	for (i = 2; i >= 0; i--) {
+		u8 g = c->res->gate[i];
+
+		if (!ry_gate_known(c, g) || WARN_ON_ONCE(!ry_gate_users[g]))
+			continue;
+		if (!--ry_gate_users[g])
+			ry_gate_write(c, g, false);
+	}
 	spin_unlock_irqrestore(&ry_cgc_lock, flags);
 }
 
