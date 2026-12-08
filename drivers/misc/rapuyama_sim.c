@@ -55,6 +55,8 @@ struct isi_sim_adc { __u32 channel, value; };
 static const struct { u8 dev, reg; } sim_pmic_writes[] = {
 	{ 1, 0x1c }, { 1, 0x1d }, { 1, 0x1e }, { 2, 0x01 }, { 2, 0x03 },
 	{ 2, 0x04 },	/* E72: written (0x5000) when the modem leaves RF_INACTIVE (offline -> normal) */
+	{ 1, 0x02 },	/* E72: voice call answered (0xa3d0), the speech path */
+	{ 1, 0x10 },	/* E72: voice call, bit 4 = the microphone supply (0x7a58) */
 };
 
 /* development: pass writes outside the list too and log each one, to learn what the
