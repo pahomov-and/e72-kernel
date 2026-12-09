@@ -17,10 +17,16 @@
  *                 and the runtime enables it again after its handler.
  * One opener (CAP_SYS_RAWIO). Closing disables the interrupts. It does not
  * power the SIM by itself and does nothing until the runtime asks.
+ *
+ * RX FIFO guard (rapuyama_sim_rxguard.h, parameter rx_guard, on by default): while
+ * the card talks, a 1 ms timer moves bytes out of the 32-byte receive FIFO before
+ * it overflows; the runtime sees a bigger FIFO. Counters: the rx_guard attribute
+ * of the misc device (/sys/class/misc/rapuyama-sim/rx_guard).
  */
 #include <linux/atomic.h>
 #include <linux/capability.h>
 #include <linux/fs.h>
+#include <linux/hrtimer.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/miscdevice.h>
@@ -32,6 +38,8 @@
 #include <linux/spinlock.h>
 #include <linux/uaccess.h>
 #include <linux/wait.h>
+
+#include "rapuyama_sim_rxguard.h"
 
 struct isi_sim_reg { __u32 offset, size, value, write; };
 struct isi_sim_pmic { __u32 device, reg, value, write; };
@@ -45,6 +53,12 @@ struct isi_sim_adc { __u32 channel, value; };
 #define SIM_REGS	0x30
 #define SIM_NIRQ	6
 #define SIM_IRQ_FIRST	0xb1
+#define SIM_IRQ_RX	3	/* 0xb4: RX level above the threshold (register 0x14) */
+
+/* the guard tick (one jiffy at HZ=1000: the clock event has no one-shot mode here) and how
+ * long it keeps running after the last sign of a transaction */
+#define SIM_GUARD_PERIOD_NS	(500 * NSEC_PER_USEC)
+#define SIM_GUARD_IDLE_MS	500
 
 /*
  * PMIC writes the SIM path may make: device 1 regs 0x1c..0x1e (SIM supply /
@@ -65,6 +79,10 @@ static bool pmic_learn;
 module_param(pmic_learn, bool, 0644);
 MODULE_PARM_DESC(pmic_learn, "allow and log PMIC writes outside the SIM allowlist (development)");
 
+static bool rx_guard = true;
+module_param(rx_guard, bool, 0644);
+MODULE_PARM_DESC(rx_guard, "drain the SIM RX FIFO in the kernel while the card talks (takes effect on the next open)");
+
 struct sim_bridge {
 	void __iomem *regs;
 	int irq[SIM_NIRQ];
@@ -74,7 +92,59 @@ struct sim_bridge {
 	wait_queue_head_t wait;
 	atomic_t open;
 	struct miscdevice misc;
+	/* RX FIFO guard, all under lock */
+	bool guard_on;			/* rx_guard at open */
+	bool guard_running;
+	unsigned long guard_until;	/* jiffies */
+	struct hrtimer guard_timer;
+	struct sim_rxguard rx;
 };
+
+/* lock held: raise the RX interrupt from the total level when the hardware cannot see it */
+static bool sim_rx_emulate(struct sim_bridge *b)
+{
+	if (!b->enabled[SIM_IRQ_RX] || !sim_rxguard_rx_ready(&b->rx, b->regs))
+		return false;
+	b->enabled[SIM_IRQ_RX] = false;
+	disable_irq_nosync(b->irq[SIM_IRQ_RX]);
+	b->pending |= BIT(SIM_IRQ_RX);
+	b->rx.emulated++;
+	return true;
+}
+
+/* lock held: a card transaction is (still) going on */
+static void sim_guard_kick(struct sim_bridge *b)
+{
+	if (!b->guard_on)
+		return;
+	b->guard_until = jiffies + msecs_to_jiffies(SIM_GUARD_IDLE_MS);
+	if (!b->guard_running) {
+		b->guard_running = true;
+		hrtimer_start(&b->guard_timer, ns_to_ktime(SIM_GUARD_PERIOD_NS), HRTIMER_MODE_REL);
+	}
+}
+
+static enum hrtimer_restart sim_guard_tick(struct hrtimer *t)
+{
+	struct sim_bridge *b = container_of(t, struct sim_bridge, guard_timer);
+	enum hrtimer_restart ret = HRTIMER_RESTART;
+	bool wake;
+
+	spin_lock(&b->lock);
+	if (sim_rxguard_drain(&b->rx, b->regs))
+		b->guard_until = jiffies + msecs_to_jiffies(SIM_GUARD_IDLE_MS);
+	wake = sim_rx_emulate(b);
+	if (!b->guard_on || time_after(jiffies, b->guard_until)) {
+		b->guard_running = false;
+		ret = HRTIMER_NORESTART;
+	} else {
+		hrtimer_forward_now(t, ns_to_ktime(SIM_GUARD_PERIOD_NS));
+	}
+	spin_unlock(&b->lock);
+	if (wake)
+		wake_up_interruptible(&b->wait);
+	return ret;
+}
 
 static irqreturn_t sim_irq(int irq, void *data)
 {
@@ -92,6 +162,7 @@ static irqreturn_t sim_irq(int irq, void *data)
 		b->enabled[i] = false;
 	}
 	b->pending |= BIT(i);
+	sim_guard_kick(b);
 	spin_unlock(&b->lock);
 	wake_up_interruptible(&b->wait);
 	return IRQ_HANDLED;
@@ -100,16 +171,23 @@ static irqreturn_t sim_irq(int irq, void *data)
 static void sim_irq_set(struct sim_bridge *b, unsigned int i, bool on)
 {
 	unsigned long flags;
+	bool wake = false;
 
 	spin_lock_irqsave(&b->lock, flags);
 	if (on && !b->enabled[i]) {
 		b->enabled[i] = true;
 		enable_irq(b->irq[i]);
+		if (i == SIM_IRQ_RX) {
+			sim_guard_kick(b);
+			wake = sim_rx_emulate(b);	/* the level is a condition, like the hardware line */
+		}
 	} else if (!on && b->enabled[i]) {
 		b->enabled[i] = false;
 		disable_irq_nosync(b->irq[i]);
 	}
 	spin_unlock_irqrestore(&b->lock, flags);
+	if (wake)
+		wake_up_interruptible(&b->wait);
 }
 
 static struct sim_bridge *to_bridge(struct file *file)
@@ -125,7 +203,13 @@ static int sim_open(struct inode *inode, struct file *file)
 		return -EPERM;
 	if (atomic_cmpxchg(&b->open, 0, 1))
 		return -EBUSY;
+	spin_lock_irq(&b->lock);
 	b->pending = 0;
+	memset(&b->rx, 0, sizeof(b->rx));
+	b->rx.last_ptr = ~0u;
+	b->rx.threshold = SIM_FIFO_DEPTH;	/* unknown until the runtime writes 0x14 */
+	b->guard_on = READ_ONCE(rx_guard);
+	spin_unlock_irq(&b->lock);
 	return 0;
 }
 
@@ -136,6 +220,15 @@ static int sim_release(struct inode *inode, struct file *file)
 
 	for (i = 0; i < SIM_NIRQ; i++)
 		sim_irq_set(b, i, false);
+	spin_lock_irq(&b->lock);
+	b->guard_on = false;
+	spin_unlock_irq(&b->lock);
+	hrtimer_cancel(&b->guard_timer);
+	b->guard_running = false;
+	if (b->rx.drained || b->rx.near_full)
+		dev_info(b->misc.this_device,
+			 "RX guard: %u bytes kept, up to %u queued, %u interrupts raised, %u near-full ticks, %u queue-full ticks\n",
+			 b->rx.drained, b->rx.max_n, b->rx.emulated, b->rx.near_full, b->rx.queue_full);
 	atomic_set(&b->open, 0);
 	return 0;
 }
@@ -183,6 +276,54 @@ static bool sim_pmic_write_ok(u32 dev, u32 reg)
 	return false;
 }
 
+/* one register access; the FIFO registers go through the RX guard */
+static void sim_reg_access(struct sim_bridge *b, struct isi_sim_reg *r)
+{
+	unsigned long flags;
+	bool wake = false;
+	u8 byte;
+
+	spin_lock_irqsave(&b->lock, flags);
+	if (r->write) {
+		if (r->size == 4)
+			writel(r->value, b->regs + r->offset);
+		else if (r->size == 2)
+			writew(r->value, b->regs + r->offset);
+		else
+			writeb(r->value, b->regs + r->offset);
+		if (r->offset == SIM_REG_TX) {
+			sim_guard_kick(b);
+		} else if (r->offset == SIM_REG_THRESHOLD) {
+			b->rx.threshold = r->value & 31;
+			sim_guard_kick(b);
+			wake = sim_rx_emulate(b);
+		} else if (r->offset == SIM_REG_CTRL && r->size == 4 &&
+			   (r->value == SIM_CTRL_START || r->value == SIM_CTRL_RX)) {
+			sim_rxguard_reset(&b->rx);
+		}
+	} else if (r->offset == SIM_REG_RX) {
+		sim_guard_kick(b);	/* the runtime is reading a reply */
+		r->value = sim_rxguard_pop(&b->rx, &byte) ? byte : readb(b->regs + SIM_REG_RX);
+	} else if (r->offset == SIM_REG_PTR || r->offset == SIM_REG_PTR + 1) {
+		/* any width: the view of the whole pointer register, then the bytes asked for */
+		u32 view = sim_rxguard_ptr_view(&b->rx, readw(b->regs + SIM_REG_PTR));
+
+		sim_guard_kick(b);	/* polled while the runtime waits for card bytes */
+		if (r->size == 4)
+			r->value = (readl(b->regs + SIM_REG_PTR) & ~0xffffu) | view;
+		else if (r->size == 2)
+			r->value = view;
+		else
+			r->value = (view >> ((r->offset - SIM_REG_PTR) * 8)) & 0xff;
+	} else {
+		r->value = r->size == 4 ? readl(b->regs + r->offset) :
+			   r->size == 2 ? readw(b->regs + r->offset) : readb(b->regs + r->offset);
+	}
+	spin_unlock_irqrestore(&b->lock, flags);
+	if (wake)
+		wake_up_interruptible(&b->wait);
+}
+
 static long sim_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct sim_bridge *b = to_bridge(file);
@@ -201,17 +342,7 @@ static long sim_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		if (r.offset >= SIM_REGS || !(r.size == 1 || r.size == 2 || r.size == 4) ||
 		    (r.offset & (r.size - 1)) || (r.offset >= 0x20 && r.offset < 0x24 && r.size != 1))
 			return -EINVAL;
-		if (r.write) {
-			if (r.size == 4)
-				writel(r.value, b->regs + r.offset);
-			else if (r.size == 2)
-				writew(r.value, b->regs + r.offset);
-			else
-				writeb(r.value, b->regs + r.offset);
-		} else {
-			r.value = r.size == 4 ? readl(b->regs + r.offset) :
-				  r.size == 2 ? readw(b->regs + r.offset) : readb(b->regs + r.offset);
-		}
+		sim_reg_access(b, &r);
 		return copy_to_user(up, &r, sizeof(r)) ? -EFAULT : 0;
 	}
 	case ISI_SIM_PMIC: {
@@ -266,6 +397,29 @@ static long sim_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	return -ENOTTY;
 }
 
+static ssize_t rx_guard_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	/* misc_register sets the misc device's drvdata to the struct miscdevice */
+	struct sim_bridge *b = container_of((struct miscdevice *)dev_get_drvdata(dev), struct sim_bridge, misc);
+	const struct sim_rxguard *g = &b->rx;
+	unsigned long flags;
+	u32 v[9];
+
+	spin_lock_irqsave(&b->lock, flags);
+	v[0] = b->guard_on; v[1] = g->drained; v[2] = g->max_n; v[3] = g->n; v[4] = g->emulated;
+	v[5] = g->near_full; v[6] = g->queue_full; v[7] = g->flushed; v[8] = b->guard_running;
+	spin_unlock_irqrestore(&b->lock, flags);
+	return sysfs_emit(buf, "on %u running %u kept %u max_queued %u queued_now %u raised %u near_full %u queue_full %u flushed %u\n",
+			  v[0], v[8], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
+}
+static DEVICE_ATTR_RO(rx_guard);
+
+static struct attribute *sim_attrs[] = {
+	&dev_attr_rx_guard.attr,
+	NULL
+};
+ATTRIBUTE_GROUPS(sim);
+
 static const struct file_operations sim_fops = {
 	.owner = THIS_MODULE,
 	.open = sim_open,
@@ -293,6 +447,8 @@ static int sim_probe(struct platform_device *pdev)
 		return PTR_ERR(b->regs);
 	spin_lock_init(&b->lock);
 	init_waitqueue_head(&b->wait);
+	hrtimer_init(&b->guard_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+	b->guard_timer.function = sim_guard_tick;
 	for (i = 0; i < SIM_NIRQ; i++) {
 		b->irq[i] = platform_get_irq(pdev, i);
 		if (b->irq[i] < 0)
@@ -306,6 +462,7 @@ static int sim_probe(struct platform_device *pdev)
 	b->misc.name = "rapuyama-sim";
 	b->misc.fops = &sim_fops;
 	b->misc.parent = &pdev->dev;
+	b->misc.groups = sim_groups;
 	ret = misc_register(&b->misc);
 	if (ret)
 		return ret;
@@ -320,6 +477,7 @@ static void sim_remove(struct platform_device *pdev)
 	struct sim_bridge *b = platform_get_drvdata(pdev);
 
 	misc_deregister(&b->misc);
+	hrtimer_cancel(&b->guard_timer);
 }
 
 static const struct of_device_id sim_of_match[] = {
