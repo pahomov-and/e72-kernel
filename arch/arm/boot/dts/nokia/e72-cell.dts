@@ -32,11 +32,12 @@
 			interrupts = <177>, <178>, <179>, <180>, <181>, <182>;
 		};
 
-		/* modem audio path: EHwClkACodec (CGC resource 0x22) held on while the
-		 * rapuyama-acodec-clock module is loaded (acodec-clock.c) */
+		/* modem audio path, held on while the rapuyama-acodec-clock module is loaded
+		 * (acodec-clock.c): EHwClkACodec (CGC resource 0x22) and EHwClkDspSpi1 (0x21, cgc+0x180
+		 * bit 4; the microphone's way to the DSP, switched on by Symbian only late in its boot) */
 		acodec-clock {
 			compatible = "nokia,rapuyama-acodec-clock";
-			clocks = <&cgc 0x22>;
+			clocks = <&cgc 0x22>, <&cgc 0x21>;
 		};
 	};
 };

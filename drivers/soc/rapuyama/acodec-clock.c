@@ -8,7 +8,10 @@
  * the hardware, so Linux has to hold the clock: this driver enables it while it is bound
  * (load the module before the audio path starts, unload it to switch the clock off), the
  * role of the E6 runtime's audio_clock.ko. Device tree: a node with
- * compatible "nokia,rapuyama-acodec-clock" and clocks = <&cgc 0x22>. Without that node
+ * compatible "nokia,rapuyama-acodec-clock" and clocks = <&cgc 0x22>, plus any other clock of the
+ * audio path; all of them are held. On the E72 that is also EHwClkDspSpi1 (resource 0x21): Symbian
+ * switches it on late in its boot, so a Linux started early (16 s after power-on) had the earpiece but
+ * no microphone in calls (2026-12-09). Without that node
  * (an older dtb) the module takes resource 0x22 straight from the "nokia,rapuyama-cgc"
  * provider at load and releases it at unload.
  */
@@ -24,17 +27,18 @@
 
 static int acodec_clock_probe(struct platform_device *pdev)
 {
-	struct clk *clk = devm_clk_get_enabled(&pdev->dev, NULL);
+	struct clk_bulk_data *clks;
+	int ret = devm_clk_bulk_get_all_enable(&pdev->dev, &clks);
 
-	if (IS_ERR(clk))
-		return dev_err_probe(&pdev->dev, PTR_ERR(clk), "ACodec clock\n");
-	dev_info(&pdev->dev, "ACodec clock on (%lu Hz)\n", clk_get_rate(clk));
+	if (ret)
+		return dev_err_probe(&pdev->dev, ret, "audio path clocks\n");
+	dev_info(&pdev->dev, "audio path clocks on\n");
 	return 0;
 }
 
 static void acodec_clock_remove(struct platform_device *pdev)
 {
-	dev_info(&pdev->dev, "ACodec clock off\n");	/* devm disables it after this */
+	dev_info(&pdev->dev, "audio path clocks off\n");	/* devm disables them after this */
 }
 
 static const struct of_device_id acodec_clock_of_match[] = {
