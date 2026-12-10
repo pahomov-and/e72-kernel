@@ -97,12 +97,51 @@ static int jt8ew9_post_poweron(struct ccs_sensor *sensor)
  * x_output_size carries pixels (the whole field of view squeezed), the rest of
  * each line is filler. Symbian's mode tables (0x801e4368 / 0x801e43e8) write
  * 0x00 with the full 2608x1960 readout (all still sizes) and 0x06 with the
- * 1296x972 viewfinder / video mode (plus y_odd_inc 3). The driver scales by
- * itself, so the full-readout value is used.
+ * 1296x972 viewfinder / video mode (plus y_odd_inc 3). Power on writes the
+ * full-readout value; the viewfinder mode switches to the binned one at
+ * stream start (e72_binning below).
  */
 static bool e72_vendor_init = true;
 module_param(e72_vendor_init, bool, 0644);
 MODULE_PARM_DESC(e72_vendor_init, "E72 main camera: write Symbian's vendor registers at power on (development)");
+
+/*
+ * Viewfinder / video with the sensor's analogue 2x2 binning, as in Symbian's
+ * mode table 0x801e43e8: 0x3014 = 0x06 (bit 2 bins the columns, bit 1 is the
+ * row half of the same binning) and y_odd_inc 3, which reads rows 0, 1, 4,
+ * 5, ...: 980 of the 1960 (with every row read, rows 4i+2 and 4i+3 come out
+ * darker). The camera app asks ccs for the whole array scaled 1/2 both ways
+ * (1296x976); that one configuration is streamed binned with the scaler off,
+ * reading half the rows: twice the frame rate. Every other one is untouched.
+ *
+ * A binned frame is 980 rows + vertical blanking: the VBLANK control keeps
+ * its meaning, FRAME_LENGTH_LINES is translated (e72carp_reg_access()).
+ * Exposure stays in lines of the same length; the app keeps it within the
+ * binned frame, the control range is not narrowed. The app learns the mode
+ * from /sys/module/ccs/parameters/e72_binning when it starts the viewfinder;
+ * the parameter is read at every stream start.
+ */
+static bool e72_binning = true;
+module_param(e72_binning, bool, 0644);
+MODULE_PARM_DESC(e72_binning, "E72 main camera: stream the 1/2 scaled whole array with analogue 2x2 binning (read at stream start)");
+
+#define E72CARP_ARRAY_WIDTH	2608
+#define E72CARP_ARRAY_HEIGHT	1960
+#define E72CARP_VF_WIDTH	1296	/* ccs's 1/2 scaling: 2608 / 32 * 16 */
+#define E72CARP_VF_HEIGHT	976	/* 1960 / 32 * 16 */
+#define E72CARP_BIN_LINES	(E72CARP_ARRAY_HEIGHT / 2)
+
+#define E72CARP_REG_BIN		CCI_REG8(0x3014)
+#define E72CARP_BIN_2X2		0x06
+#define E72CARP_BIN_Y_ODD_INC	3
+
+/*
+ * The sensor may hold the binned registers: set before they are written,
+ * cleared once they are back (or by a power cycle), so a failed restore is
+ * retried at the next start. A static, not a field of struct ccs_sensor: the
+ * quirk serves the phone's one main camera.
+ */
+static bool e72carp_binned;
 
 static int e72carp_post_poweron(struct ccs_sensor *sensor)
 {
@@ -141,14 +180,132 @@ static int e72carp_post_poweron(struct ccs_sensor *sensor)
 		{ 0x3014, 0x00 },
 	};
 
+	/* XSHUTDOWN reset the sensor: 0x3014 0, y_odd_inc 1, not binned */
+	e72carp_binned = false;
+
 	if (!e72_vendor_init)
 		return 0;
 
 	return ccs_write_addr_8s(sensor, regs, ARRAY_SIZE(regs));
 }
 
+/*
+ * The app's viewfinder: the whole array, the scaler halving both ways.
+ * Flips are not looked at (the app sets none): whether y_odd_inc 3 still
+ * skips the darker rows of a flipped readout is untested.
+ */
+static bool e72carp_vf_mode(struct ccs_sensor *sensor)
+{
+	const struct v4l2_rect *pa = &sensor->pa_src;
+
+	return pa->left == 0 && pa->top == 0 &&
+	       pa->width == E72CARP_ARRAY_WIDTH &&
+	       pa->height == E72CARP_ARRAY_HEIGHT &&
+	       sensor->binning_horizontal == 1 &&
+	       sensor->binning_vertical == 1 &&
+	       /* no digital crop in front of the scaler */
+	       sensor->scaler_sink.width == E72CARP_ARRAY_WIDTH &&
+	       sensor->scaler_sink.height == E72CARP_ARRAY_HEIGHT &&
+	       sensor->scaling_mode == SMIAPP_SCALING_MODE_BOTH &&
+	       sensor->scale_m == 2 * CCS_LIM(sensor, SCALER_N_MIN) &&
+	       sensor->src_src.width == E72CARP_VF_WIDTH &&
+	       sensor->src_src.height == E72CARP_VF_HEIGHT;
+}
+
+/*
+ * Back to the full readout that every other mode streams with; ccs rewrites
+ * SCALING_MODE itself at each start. The frame length goes back to ccs's
+ * own too: a following stream that keeps the VBLANK value gets no control
+ * write, so it would run with the binned one.
+ */
+static int e72carp_unbin(struct ccs_sensor *sensor)
+{
+	int rval;
+
+	/* first: the frame length below is ccs's, not to be translated */
+	e72carp_binned = false;
+
+	rval = ccs_write_addr(sensor, E72CARP_REG_BIN, 0);
+	if (!rval)
+		rval = ccs_write(sensor, Y_ODD_INC, 1);
+	if (!rval)
+		rval = ccs_write(sensor, FRAME_LENGTH_LINES,
+				 sensor->pa_src.height + sensor->vblank->val);
+	if (rval)
+		e72carp_binned = true;	/* may still be binned: retry */
+
+	return rval;
+}
+
+/*
+ * Runs after ccs has written the scaler and the output size, just before
+ * MODE_SELECT. The address range and x/y_output_size (1296x976) stay as ccs
+ * wrote them: the frame sent has the same size and field of view as the
+ * scaled one, so the receiver side does not change.
+ */
+static int e72carp_pre_streamon(struct ccs_sensor *sensor)
+{
+	struct i2c_client *client = v4l2_get_subdevdata(&sensor->src->sd);
+	bool bin = e72_binning && e72carp_vf_mode(sensor);
+	int rval;
+
+	/*
+	 * The app goes by the parameter alone, ccs's "real timeperframe" by
+	 * 1960 rows: what this stream really reads
+	 */
+	dev_dbg(&client->dev, "e72: %s\n",
+		bin ? "binned 2x2, 980 rows read" : "not binned");
+
+	if (!bin)
+		return e72carp_binned ? e72carp_unbin(sensor) : 0;
+
+	/* first: the frame length below is to be translated */
+	e72carp_binned = true;
+
+	rval = ccs_write_addr(sensor, E72CARP_REG_BIN, E72CARP_BIN_2X2);
+	if (!rval)
+		rval = ccs_write(sensor, Y_ODD_INC, E72CARP_BIN_Y_ODD_INC);
+	if (!rval)
+		rval = ccs_write(sensor, SCALING_MODE,
+				 CCS_SCALING_MODE_NO_SCALING);
+	if (!rval)
+		rval = ccs_write(sensor, FRAME_LENGTH_LINES,
+				 sensor->pa_src.height + sensor->vblank->val);
+	if (rval)
+		e72carp_unbin(sensor);	/* the start fails: first error */
+
+	return rval;
+}
+
+static int e72carp_post_streamoff(struct ccs_sensor *sensor)
+{
+	return e72carp_binned ? e72carp_unbin(sensor) : 0;
+}
+
+/*
+ * FRAME_LENGTH_LINES is written as pa_src.height + the VBLANK control: by
+ * the control (handler setup at power on, changes while powered) and by the
+ * two functions above. Binned, the same blanking follows the 980 rows read
+ * instead of the 1960 of the array. Only while streaming (ccs sets that
+ * before the start and clears it after a failed start or a stop): the flag
+ * a failed start leaves set does nothing until the next start, which writes
+ * the frame length again in either mode.
+ */
+static int e72carp_reg_access(struct ccs_sensor *sensor, bool write,
+			      u32 *reg, u32 *val)
+{
+	if (write && *reg == CCS_R_FRAME_LENGTH_LINES &&
+	    e72carp_binned && sensor->streaming)
+		*val = *val - sensor->pa_src.height + E72CARP_BIN_LINES;
+
+	return 0;
+}
+
 const struct ccs_quirk smiapp_e72carp_quirk = {
 	.post_poweron = e72carp_post_poweron,
+	.pre_streamon = e72carp_pre_streamon,
+	.post_streamoff = e72carp_post_streamoff,
+	.reg_access = e72carp_reg_access,
 };
 
 const struct ccs_quirk smiapp_jt8ew9_quirk = {
