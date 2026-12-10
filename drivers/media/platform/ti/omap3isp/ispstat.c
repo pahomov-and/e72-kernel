@@ -155,10 +155,22 @@ static void isp_stat_buf_insert_magic(struct ispstat *stat,
 					   DMA_BIDIRECTIONAL);
 }
 
+/*
+ * On the RapuYama SoC the ISP has no IOMMU: the buffers come straight from
+ * dma_alloc_coherent() and the scatter table made for them with
+ * dma_get_sgtable() was never mapped, so its DMA addresses are not set and
+ * syncing it works on a wrong address (a kernel oops). The buffers are
+ * coherent; there is nothing to sync.
+ */
+static bool isp_stat_buf_coherent(struct ispstat *stat)
+{
+	return ISP_STAT_USES_DMAENGINE(stat) || stat->isp->rapuyama;
+}
+
 static void isp_stat_buf_sync_for_device(struct ispstat *stat,
 					 struct ispstat_buffer *buf)
 {
-	if (ISP_STAT_USES_DMAENGINE(stat))
+	if (isp_stat_buf_coherent(stat))
 		return;
 
 	dma_sync_sg_for_device(stat->isp->dev, buf->sgt.sgl,
@@ -168,7 +180,7 @@ static void isp_stat_buf_sync_for_device(struct ispstat *stat,
 static void isp_stat_buf_sync_for_cpu(struct ispstat *stat,
 				      struct ispstat_buffer *buf)
 {
-	if (ISP_STAT_USES_DMAENGINE(stat))
+	if (isp_stat_buf_coherent(stat))
 		return;
 
 	dma_sync_sg_for_cpu(stat->isp->dev, buf->sgt.sgl,
@@ -514,6 +526,10 @@ int omap3isp_stat_request_statistics_time32(struct ispstat *stat,
 {
 	struct omap3isp_stat_data data64 = { };
 	int ret;
+
+	/* the caller's buffer: without it every request failed (buffer too small) */
+	data64.buf = (void __user *)(uintptr_t)data->buf;
+	data64.buf_size = data->buf_size;
 
 	ret = omap3isp_stat_request_statistics(stat, &data64);
 	if (ret)
