@@ -167,3 +167,194 @@
 		};
 	};
 };
+
+/*
+ * Main camera (docs: e72-linux camera notes; Symbian campdd.pdd of ROM 081.003):
+ * an SMIA sensor (model 0x3e2f, manufacturer 0x09) at i2c0 0x10 on CCP2 into the
+ * ISP at 0x20034000, an OMAP3630 ISP (revision 15.0) with the CCP2 receiver only.
+ *
+ * Clocks: campdd's power resources 0x0e (EHwClkDomISP: the ISP power domain)
+ * and 0x0d (EHwClkCamera). cam_mclk is the 38.4 MHz system clock; the ISP
+ * divides it by 4 for the sensor's 9.6 MHz (campdd: TCTRL_CTRL DIVA 4, sensor
+ * PLL maths with 9.6 MHz).
+ *
+ * Power, campdd's order: GPIO 19, 1 ms, GPIO 18, 2 ms, GPIO 16, 10 ms (through
+ * the Symbian GPIO API), later 500 ms, GPIO 176, 139, 167, then XSHUTDOWN
+ * (GPIO 168) high, low, high. Modelled as a chain of fixed regulators, each
+ * one the previous one's consumer, so enabling the last raises them in order.
+ *
+ * CCP2: data/strobe on both sides (ISP CTRL 0x116, sensor 0x0111 = 1), 576 Mbit/s
+ * (Symbian's register table 0x801e3270: pre 2, mult 120, op_sys_div 1 at
+ * 9.6 MHz), i.e. a 288 MHz link frequency.
+ *
+ * Frame buffers: no IOMMU on this path (Symbian leaves the ISP MMU off), so
+ * physically contiguous buffers from the ISP's own CMA area (CONFIG_DMA_CMA):
+ * 16 MB at the top of Linux RAM, which Linux uses for movable pages while the
+ * camera does not need it. A 5 Mpixel UYVY photo takes 10 MB of it.
+ */
+/ {
+	reserved-memory {
+		/* reusable = CMA. Inside the memory node so its struct pages exist
+		 * (the earlier no-map pool outside RAM oopsed on mmap in the ARMv6
+		 * cache maintenance unless it sat in its own 4 MB pageblock); base
+		 * and size 4 MB aligned (pageblock = CMA_MIN_ALIGNMENT_BYTES). No
+		 * linux,cma-default: with cma= on the command line such a node is
+		 * dropped and the ISP probe fails. */
+		isp_pool: isp-cma@16000000 {
+			compatible = "shared-dma-pool";
+			reg = <0x16000000 0x01000000>;
+			reusable;
+		};
+	};
+
+	/* the cgc gates carry no rate: rates as fixed clocks, the camera gate
+	 * (resource 0x0d) is the ISP's "cam_gate" */
+	cam_mclk: cam-mclk {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <38400000>;
+		clock-output-names = "cam_mclk";	/* omap3isp's xclk parent name */
+	};
+
+	/* ISP interface clock rate for omap3isp's bandwidth sums and the CCP2
+	 * video port divider: OMAP3's L3 value, the RapuYama one is unknown */
+	isp_l3_ick: isp-l3-ick {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <166000000>;
+	};
+
+	/* the ISP's CSI2 functional clock: no CSI2 receiver here */
+	isp_csi2_fck: isp-csi2-fck {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <96000000>;
+	};
+
+	cam_gpio19: regulator-cam-gpio19 {
+		compatible = "regulator-fixed";
+		regulator-name = "cam-gpio19";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		gpio = <&gpio 19 0>;
+		enable-active-high;
+		startup-delay-us = <1000>;
+	};
+
+	cam_gpio18: regulator-cam-gpio18 {
+		compatible = "regulator-fixed";
+		regulator-name = "cam-gpio18";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		gpio = <&gpio 18 0>;
+		enable-active-high;
+		startup-delay-us = <2000>;
+		vin-supply = <&cam_gpio19>;
+	};
+
+	cam_gpio16: regulator-cam-gpio16 {
+		compatible = "regulator-fixed";
+		regulator-name = "cam-gpio16";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		gpio = <&gpio 16 0>;
+		enable-active-high;
+		startup-delay-us = <500000>;
+		vin-supply = <&cam_gpio18>;
+	};
+
+	cam_gpio176: regulator-cam-gpio176 {
+		compatible = "regulator-fixed";
+		regulator-name = "cam-gpio176";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		gpio = <&gpio 176 0>;
+		enable-active-high;
+		vin-supply = <&cam_gpio16>;
+	};
+
+	cam_gpio139: regulator-cam-gpio139 {
+		compatible = "regulator-fixed";
+		regulator-name = "cam-gpio139";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		gpio = <&gpio 139 0>;
+		enable-active-high;
+		vin-supply = <&cam_gpio176>;
+	};
+
+	cam_supply: regulator-cam-gpio167 {
+		compatible = "regulator-fixed";
+		regulator-name = "cam-gpio167";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		gpio = <&gpio 167 0>;
+		enable-active-high;
+		startup-delay-us = <1000>;
+		vin-supply = <&cam_gpio139>;
+	};
+};
+
+&{/soc} {
+	isp: isp@20034000 {
+		compatible = "nokia,rapuyama-isp";
+		/* the ISP up to the MMU (+0x1400, unused); the camera control
+		 * word at cgc+0x138 */
+		reg = <0x20034000 0x12fc>, <0x20033038 0x4>;
+		interrupts = <201>;
+		clocks = <&cgc 0x0e>, <&cam_mclk>, <&isp_csi2_fck>, <&isp_l3_ick>,
+			 <&cgc 0x0d>;
+		clock-names = "cam_ick", "cam_mclk", "csi2_96m_fck", "l3_ick",
+			      "cam_gate";
+		#clock-cells = <1>;
+		memory-region = <&isp_pool>;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@1 {
+				reg = <1>;
+				isp_ccp2_in: endpoint {
+					remote-endpoint = <&cam_main_out>;
+					bus-type = <3>;		/* CCP2 */
+					clock-lanes = <1>;
+					data-lanes = <0>;
+					lane-polarity = <0 0>;
+					clock-inv = <0>;
+					/* PHY_SEL as Symbian's campdd (CCP2 CTRL
+					 * 0x116); the sensor's own mode (0x0111)
+					 * is left as Symbian leaves it */
+					strobe = <1>;
+					crc = <0>;
+				};
+			};
+		};
+	};
+};
+
+&i2c0 {
+	camera@10 {
+		compatible = "nokia,smia";
+		reg = <0x10>;
+		clocks = <&isp 0>;		/* cam_xclka */
+		clock-frequency = <9600000>;
+		vana-supply = <&cam_supply>;
+		vcore-supply = <&cam_supply>;
+		vio-supply = <&cam_supply>;
+		reset-gpios = <&gpio 168 1>;	/* XSHUTDOWN, active low */
+
+		port {
+			cam_main_out: endpoint {
+				remote-endpoint = <&isp_ccp2_in>;
+				bus-type = <3>;		/* CCP2 */
+				clock-lanes = <0>;
+				data-lanes = <1>;
+				/* data/strobe: Symbian's table writes 0x0110 as a 16-bit
+				 * word 0x0001, i.e. 0x0111 (signalling mode) = 1 */
+				strobe = <1>;
+				link-frequencies = /bits/ 64 <288000000>;
+			};
+		};
+	};
+};
