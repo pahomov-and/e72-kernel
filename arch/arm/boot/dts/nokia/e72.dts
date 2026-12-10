@@ -125,6 +125,9 @@
 		clock-names = "ick";
 		clock-frequency = <100000>;
 		nokia,hs-port = <2>;
+		/* the GPS writes its answers back as a second master to own
+		 * address 0x1f8 (10-bit): /dev/i2c2-slave */
+		nokia,slave;
 		#address-cells = <1>;
 		#size-cells = <0>;
 	};
