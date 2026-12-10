@@ -50,6 +50,7 @@ static const struct ccs_module_ident ccs_module_idents[] = {
 	CCS_IDENT_L(0x01, 0x022e, -1, "vw6558"),
 	CCS_IDENT_L(0x07, 0x7698, -1, "ovm7698"),
 	CCS_IDENT_L(0x0b, 0x4242, -1, "smiapp-003"),
+	CCS_IDENT_LQ(0x09, 0x3e2f, -1, "e72-carp", &smiapp_e72carp_quirk),
 	CCS_IDENT_L(0x0c, 0x208a, -1, "tcm8330md"),
 	CCS_IDENT_LQ(0x0c, 0x2134, -1, "tcm8500md", &smiapp_tcm8500md_quirk),
 	CCS_IDENT_L(0x0c, 0x213e, -1, "et8en2"),
@@ -371,6 +372,15 @@ static int ccs_read_frame_fmt(struct ccs_sensor *sensor)
 	return 0;
 }
 
+/* the sensor talks CCP2 (SMIA 1.0): the CSI-2 PHY settings don't apply */
+static bool ccs_is_ccp2(struct ccs_sensor *sensor)
+{
+	return sensor->hwcfg.csi_signalling_mode ==
+		SMIAPP_CSI_SIGNALLING_MODE_CCP2_DATA_CLOCK ||
+	       sensor->hwcfg.csi_signalling_mode ==
+		SMIAPP_CSI_SIGNALLING_MODE_CCP2_DATA_STROBE;
+}
+
 static int ccs_pll_configure(struct ccs_sensor *sensor)
 {
 	struct ccs_pll *pll = &sensor->pll;
@@ -392,7 +402,9 @@ static int ccs_pll_configure(struct ccs_sensor *sensor)
 	if (rval < 0)
 		return rval;
 
-	if (!(CCS_LIM(sensor, PHY_CTRL_CAPABILITY) &
+	/* CCP2 (SMIA): no CSI-2 PHY, no requested link rate register */
+	if (!ccs_is_ccp2(sensor) &&
+	    !(CCS_LIM(sensor, PHY_CTRL_CAPABILITY) &
 	      CCS_PHY_CTRL_CAPABILITY_AUTO_PHY_CTL)) {
 		/* Lane op clock ratio does not apply here. */
 		rval = ccs_write(sensor, REQUESTED_LINK_RATE,
@@ -1523,7 +1535,7 @@ static int ccs_update_phy_ctrl(struct ccs_sensor *sensor)
 	struct i2c_client *client = v4l2_get_subdevdata(&sensor->src->sd);
 	u8 val;
 
-	if (!sensor->ccs_limits)
+	if (!sensor->ccs_limits || ccs_is_ccp2(sensor))
 		return 0;
 
 	if (CCS_LIM(sensor, PHY_CTRL_CAPABILITY) &
@@ -2224,6 +2236,12 @@ static int ccs_set_format(struct v4l2_subdev *subdev,
 
 	ccs_get_crop_compose(subdev, sd_state, crops, NULL);
 
+	/*
+	 * store the sink format too: only its crop was kept, so a sink pad
+	 * left 0x0 at init stayed 0x0 and failed the link validation
+	 */
+	*v4l2_subdev_state_get_format(sd_state, fmt->pad) = fmt->format;
+
 	crops[ssd->sink_pad]->left = 0;
 	crops[ssd->sink_pad]->top = 0;
 	crops[ssd->sink_pad]->width = fmt->format.width;
@@ -2507,6 +2525,8 @@ static int ccs_sel_supported(struct v4l2_subdev *subdev,
 	}
 }
 
+static void ccs_get_native_size(struct ccs_subdev *ssd, struct v4l2_rect *r);
+
 static int ccs_set_crop(struct v4l2_subdev *subdev,
 			struct v4l2_subdev_state *sd_state,
 			struct v4l2_subdev_selection *sel)
@@ -2517,7 +2537,14 @@ static int ccs_set_crop(struct v4l2_subdev *subdev,
 
 	ccs_get_crop_compose(subdev, sd_state, crops, &comp);
 
-	if (sel->pad == ssd->sink_pad) {
+	if (ssd == sensor->pixel_array) {
+		/*
+		 * the pixel array's crop is bounded by its native size. Checked
+		 * first: its only pad is 0, which is also its (unused) sink_pad,
+		 * so the sink branch clamped every crop to the 0x0 format
+		 */
+		ccs_get_native_size(ssd, &src_size);
+	} else if (sel->pad == ssd->sink_pad) {
 		struct v4l2_mbus_framefmt *mfmt =
 			v4l2_subdev_state_get_format(sd_state, sel->pad);
 
@@ -2545,6 +2572,14 @@ static int ccs_set_crop(struct v4l2_subdev *subdev,
 	else if (sel->which == V4L2_SUBDEV_FORMAT_ACTIVE &&
 		 ssd == sensor->pixel_array)
 		sensor->pa_src = sel->r;
+
+	if (ssd == sensor->pixel_array) {
+		struct v4l2_mbus_framefmt *pafmt =
+			v4l2_subdev_state_get_format(sd_state, CCS_PA_PAD_SRC);
+
+		pafmt->width = sel->r.width;
+		pafmt->height = sel->r.height;
+	}
 
 	return 0;
 }

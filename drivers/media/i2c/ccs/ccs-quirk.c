@@ -10,6 +10,7 @@
  */
 
 #include <linux/delay.h>
+#include <linux/module.h>
 
 #include "ccs.h"
 #include "ccs-limits.h"
@@ -21,7 +22,8 @@ static int ccs_write_addr_8s(struct ccs_sensor *sensor,
 	int rval;
 
 	for (; len > 0; len--, regs++) {
-		rval = ccs_write_addr(sensor, regs->reg, regs->val);
+		/* the u16 address has no room for the CCI width flag */
+		rval = ccs_write_addr(sensor, CCI_REG8(regs->reg), regs->val);
 		if (rval < 0) {
 			dev_err(&client->dev,
 				"error %d writing reg 0x%4.4x, val 0x%2.2x",
@@ -83,6 +85,71 @@ static int jt8ew9_post_poweron(struct ccs_sensor *sensor)
 
 	return ccs_write_addr_8s(sensor, regs, ARRAY_SIZE(regs));
 }
+
+/*
+ * Nokia E72 main camera module (SMIA, manufacturer 0x09, model 0x3e2f): the
+ * vendor registers of Symbian's camera driver init table (campdd.pdd of ROM
+ * 081.003, table 0x801e3158, first module variant), mostly of unknown meaning.
+ * Without them the sensor streams (frame counter runs) but nothing reaches the
+ * CCP2 receiver; 0x30ac bit 7 alone is enough to stop the output.
+ *
+ * 0x3014: bit 2 is an analogue 2x horizontal binning: only the first half of
+ * x_output_size carries pixels (the whole field of view squeezed), the rest of
+ * each line is filler. Symbian's mode tables (0x801e4368 / 0x801e43e8) write
+ * 0x00 with the full 2608x1960 readout (all still sizes) and 0x06 with the
+ * 1296x972 viewfinder / video mode (plus y_odd_inc 3). The driver scales by
+ * itself, so the full-readout value is used.
+ */
+static bool e72_vendor_init = true;
+module_param(e72_vendor_init, bool, 0644);
+MODULE_PARM_DESC(e72_vendor_init, "E72 main camera: write Symbian's vendor registers at power on (development)");
+
+static int e72carp_post_poweron(struct ccs_sensor *sensor)
+{
+	static const struct ccs_reg_8 regs[] = {
+		{ 0x30c4, 0x01 },
+		{ 0x3000, 0x03 },
+		{ 0x3001, 0x94 },
+		{ 0x3002, 0x02 },
+		{ 0x3003, 0x95 },
+		{ 0x3004, 0x0f },
+		{ 0x3005, 0x05 },
+		{ 0x3006, 0x3c },
+		{ 0x3007, 0x8c },
+		{ 0x3008, 0x93 },
+		{ 0x3009, 0x05 },
+		{ 0x300a, 0x3a },
+		{ 0x300b, 0x0a },
+		{ 0x300c, 0x02 },
+		{ 0x300d, 0x3e },
+		{ 0x300e, 0x00 },
+		{ 0x300f, 0x09 },
+		{ 0x3010, 0x46 },
+		{ 0x3011, 0x64 },
+		{ 0x3012, 0x1e },
+		{ 0x3015, 0x00 },
+		{ 0x301b, 0x73 },
+		{ 0x301d, 0x3f },
+		{ 0x3024, 0x04 },
+		{ 0x3028, 0x40 },
+		{ 0x3070, 0xdf },
+		{ 0x3072, 0x20 },
+		{ 0x307e, 0x02 },
+		{ 0x30ac, 0x81 },
+		{ 0x3151, 0xe6 },
+		{ 0x3146, 0x40 },
+		{ 0x3014, 0x00 },
+	};
+
+	if (!e72_vendor_init)
+		return 0;
+
+	return ccs_write_addr_8s(sensor, regs, ARRAY_SIZE(regs));
+}
+
+const struct ccs_quirk smiapp_e72carp_quirk = {
+	.post_poweron = e72carp_post_poweron,
+};
 
 const struct ccs_quirk smiapp_jt8ew9_quirk = {
 	.limits = jt8ew9_limits,
