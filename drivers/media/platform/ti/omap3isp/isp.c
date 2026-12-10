@@ -40,6 +40,7 @@
  */
 
 #include <linux/clk.h>
+#include <linux/clk-provider.h>
 #include <linux/clkdev.h>
 #include <linux/delay.h>
 #include <linux/device.h>
@@ -49,6 +50,7 @@
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/omap-iommu.h>
+#include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
 #include <linux/property.h>
 #include <linux/regulator/consumer.h>
@@ -296,6 +298,9 @@ static int isp_xclk_init(struct isp_device *isp)
 {
 	struct device_node *np = isp->dev->of_node;
 	struct clk_init_data init = {};
+	/* RapuYama: cam_mclk is a dt clock of another name, take it by handle */
+	struct clk_hw *parent = isp->rapuyama ?
+		__clk_get_hw(isp->clock[ISP_CLK_CAM_MCLK]) : NULL;
 	unsigned int i;
 
 	for (i = 0; i < ARRAY_SIZE(isp->xclks); ++i)
@@ -311,7 +316,10 @@ static int isp_xclk_init(struct isp_device *isp)
 
 		init.name = i == 0 ? "cam_xclka" : "cam_xclkb";
 		init.ops = &isp_xclk_ops;
-		init.parent_names = &isp_xclk_parent_name;
+		if (parent)
+			init.parent_hws = (const struct clk_hw **)&parent;
+		else
+			init.parent_names = &isp_xclk_parent_name;
 		init.num_parents = 1;
 
 		xclk->hw.init = &init;
@@ -371,8 +379,11 @@ static void isp_enable_interrupts(struct isp_device *isp)
 			     | IRQ0ENABLE_PRV_DONE_IRQ
 			     | IRQ0ENABLE_RSZ_DONE_IRQ;
 
-	isp_reg_writel(isp, irq, OMAP3_ISP_IOMEM_MAIN, ISP_IRQ0STATUS);
-	isp_reg_writel(isp, irq, OMAP3_ISP_IOMEM_MAIN, ISP_IRQ0ENABLE);
+	/* RapuYama: no CSI2 receiver, its status registers don't exist */
+	u32 mask = isp->rapuyama ? irq & ~IRQ0ENABLE_CSIA_IRQ : irq;
+
+	isp_reg_writel(isp, mask, OMAP3_ISP_IOMEM_MAIN, ISP_IRQ0STATUS);
+	isp_reg_writel(isp, mask, OMAP3_ISP_IOMEM_MAIN, ISP_IRQ0ENABLE);
 }
 
 /*
@@ -406,9 +417,15 @@ static void isp_core_init(struct isp_device *isp, int idle)
 			  ISP_SYSCONFIG_AUTOIDLE : 0),
 		       OMAP3_ISP_IOMEM_MAIN, ISP_SYSCONFIG);
 
+	/*
+	 * RapuYama: Symbian's camera driver (campdd) also sets the SBL shared
+	 * read port A and bit 9 (ISP_CTRL 0x08200200)
+	 */
 	isp_reg_writel(isp,
 		       (isp->autoidle ? ISPCTRL_SBL_AUTOIDLE : 0) |
-		       ISPCTRL_SYNC_DETECT_VSRISE,
+		       ISPCTRL_SYNC_DETECT_VSRISE |
+		       (isp->rapuyama ? ISPCTRL_SBL_SHARED_RPORTA |
+					ISPCTRL_SCMP_CLK_EN : 0),
 		       OMAP3_ISP_IOMEM_MAIN, ISP_CTRL);
 }
 
@@ -449,7 +466,9 @@ void omap3isp_configure_bridge(struct isp_device *isp,
 		break;
 
 	case CCDC_INPUT_CCP2B:
-		ispctrl_val |= ISPCTRL_PAR_SER_CLK_SEL_CSIB;
+		/* RapuYama: the camera CCP2 receiver is the CSIA input */
+		ispctrl_val |= isp->rapuyama ? ISPCTRL_PAR_SER_CLK_SEL_CSIA :
+					       ISPCTRL_PAR_SER_CLK_SEL_CSIB;
 		break;
 
 	case CCDC_INPUT_CSI2C:
@@ -603,11 +622,20 @@ static irqreturn_t isp_isr(int irq, void *_isp)
 
 	isp_isr_sbl(isp);
 
-	if (irqstatus & IRQ0STATUS_CSIA_IRQ)
-		omap3isp_csi2_isr(&isp->isp_csi2a);
+	/*
+	 * RapuYama: the camera's CCP2 receiver sits on the CSIA input (no CSI2
+	 * receiver), its events are CSIA ones
+	 */
+	if (isp->rapuyama) {
+		if (irqstatus & (IRQ0STATUS_CSIA_IRQ | IRQ0STATUS_CSIB_IRQ))
+			omap3isp_ccp2_isr(&isp->isp_ccp2);
+	} else {
+		if (irqstatus & IRQ0STATUS_CSIA_IRQ)
+			omap3isp_csi2_isr(&isp->isp_csi2a);
 
-	if (irqstatus & IRQ0STATUS_CSIB_IRQ)
-		omap3isp_ccp2_isr(&isp->isp_ccp2);
+		if (irqstatus & IRQ0STATUS_CSIB_IRQ)
+			omap3isp_ccp2_isr(&isp->isp_ccp2);
+	}
 
 	if (irqstatus & IRQ0STATUS_CCDC_VD0_IRQ) {
 		if (isp->isp_ccdc.output & CCDC_OUTPUT_PREVIEW)
@@ -1324,7 +1352,9 @@ static int isp_enable_clocks(struct isp_device *isp)
 		dev_err(isp->dev, "failed to enable cam_ick clock\n");
 		goto out_clk_enable_ick;
 	}
-	r = clk_set_rate(isp->clock[ISP_CLK_CAM_MCLK], CM_CAM_MCLK_HZ);
+	/* RapuYama: cam_mclk is the fixed 38.4 MHz system clock */
+	r = isp->rapuyama ? 0 :
+		clk_set_rate(isp->clock[ISP_CLK_CAM_MCLK], CM_CAM_MCLK_HZ);
 	if (r) {
 		dev_err(isp->dev, "clk_set_rate for cam_mclk failed\n");
 		goto out_clk_enable_mclk;
@@ -1334,8 +1364,24 @@ static int isp_enable_clocks(struct isp_device *isp)
 		dev_err(isp->dev, "failed to enable cam_mclk clock\n");
 		goto out_clk_enable_mclk;
 	}
+	/*
+	 * RapuYama: the cgc gates have no rate, so cam_mclk is a fixed rate
+	 * clock and its gate a clock of its own
+	 */
+	r = clk_prepare_enable(isp->cam_gate);
+	if (r) {
+		dev_err(isp->dev, "failed to enable cam_gate clock\n");
+		clk_disable_unprepare(isp->clock[ISP_CLK_CAM_MCLK]);
+		goto out_clk_enable_mclk;
+	}
+	/*
+	 * RapuYama: campdd clears bit 6 of this word before it programs the
+	 * sensor clock divider (TCTRL_CTRL); role unknown
+	 */
+	if (isp->camctl)
+		writel(readl(isp->camctl) & ~BIT(6), isp->camctl);
 	rate = clk_get_rate(isp->clock[ISP_CLK_CAM_MCLK]);
-	if (rate != CM_CAM_MCLK_HZ)
+	if (!isp->rapuyama && rate != CM_CAM_MCLK_HZ)
 		dev_warn(isp->dev, "unexpected cam_mclk rate:\n"
 				   " expected : %d\n"
 				   " actual   : %ld\n", CM_CAM_MCLK_HZ, rate);
@@ -1360,6 +1406,7 @@ out_clk_enable_ick:
  */
 static void isp_disable_clocks(struct isp_device *isp)
 {
+	clk_disable_unprepare(isp->cam_gate);
 	clk_disable_unprepare(isp->clock[ISP_CLK_CAM_ICK]);
 	clk_disable_unprepare(isp->clock[ISP_CLK_CAM_MCLK]);
 	clk_disable_unprepare(isp->clock[ISP_CLK_CSI2_FCK]);
@@ -1385,6 +1432,12 @@ static int isp_get_clocks(struct isp_device *isp)
 		}
 
 		isp->clock[i] = clk;
+	}
+
+	if (isp->rapuyama) {
+		isp->cam_gate = devm_clk_get_optional(isp->dev, "cam_gate");
+		if (IS_ERR(isp->cam_gate))
+			return PTR_ERR(isp->cam_gate);
 	}
 
 	return 0;
@@ -1957,6 +2010,9 @@ static void isp_detach_iommu(struct isp_device *isp)
 
 static int isp_attach_iommu(struct isp_device *isp)
 {
+	/* RapuYama: the ISP MMU stays in bypass, buffers are physical */
+	if (isp->rapuyama)
+		return 0;
 #ifdef CONFIG_ARM_DMA_USE_IOMMU
 	struct dma_iommu_mapping *mapping;
 	int ret;
@@ -2012,8 +2068,10 @@ static void isp_remove(struct platform_device *pdev)
 	__omap3isp_put(isp, false);
 
 	media_entity_enum_cleanup(&isp->crashed);
+	if (isp->rapuyama)
+		of_reserved_mem_device_release(isp->dev);
 
-	kfree(isp);
+	kvfree(isp);
 }
 
 enum isp_of_phy {
@@ -2261,28 +2319,39 @@ static int isp_probe(struct platform_device *pdev)
 	int ret;
 	int i, m;
 
-	isp = kzalloc(sizeof(*isp), GFP_KERNEL);
+	/*
+	 * kvzalloc: struct isp_device is about 64 KB, an order-4 kmalloc that
+	 * fails once memory is fragmented (module loaded after a long uptime);
+	 * nothing in it is used for DMA.
+	 */
+	isp = kvzalloc(sizeof(*isp), GFP_KERNEL);
 	if (!isp) {
 		dev_err(&pdev->dev, "could not allocate memory\n");
 		return -ENOMEM;
 	}
 
-	ret = fwnode_property_read_u32(of_fwnode_handle(pdev->dev.of_node),
-				       "ti,phy-type", &isp->phy_type);
-	if (ret)
-		goto error_release_isp;
+	isp->rapuyama = of_device_is_compatible(pdev->dev.of_node,
+						"nokia,rapuyama-isp");
+	if (isp->rapuyama) {
+		isp->phy_type = ISP_PHY_TYPE_3630;
+	} else {
+		ret = fwnode_property_read_u32(of_fwnode_handle(pdev->dev.of_node),
+					       "ti,phy-type", &isp->phy_type);
+		if (ret)
+			goto error_release_isp;
 
-	isp->syscon = syscon_regmap_lookup_by_phandle(pdev->dev.of_node,
-						      "syscon");
-	if (IS_ERR(isp->syscon)) {
-		ret = PTR_ERR(isp->syscon);
-		goto error_release_isp;
+		isp->syscon = syscon_regmap_lookup_by_phandle(pdev->dev.of_node,
+							      "syscon");
+		if (IS_ERR(isp->syscon)) {
+			ret = PTR_ERR(isp->syscon);
+			goto error_release_isp;
+		}
+
+		ret = of_property_read_u32_index(pdev->dev.of_node,
+						 "syscon", 1, &isp->syscon_offset);
+		if (ret)
+			goto error_release_isp;
 	}
-
-	ret = of_property_read_u32_index(pdev->dev.of_node,
-					 "syscon", 1, &isp->syscon_offset);
-	if (ret)
-		goto error_release_isp;
 
 	isp->autoidle = autoidle;
 
@@ -2321,7 +2390,7 @@ static int isp_probe(struct platform_device *pdev)
 	 * ISP revision specific portions a little later in the
 	 * function.
 	 */
-	for (i = 0; i < 2; i++) {
+	for (i = 0; i < (isp->rapuyama ? 1 : 2); i++) {
 		unsigned int map_idx = i ? OMAP3_ISP_IOMEM_CSI2A_REGS1 : 0;
 
 		isp->mmio_base[map_idx] =
@@ -2332,11 +2401,34 @@ static int isp_probe(struct platform_device *pdev)
 		}
 	}
 
+	/*
+	 * RapuYama: the second reg is the camera control word (shared with the
+	 * clock controller's range, so not requested); frame buffers come from
+	 * the ISP's own CMA area (no IOMMU, physically contiguous buffers)
+	 */
+	if (isp->rapuyama) {
+		struct resource *ctl = platform_get_resource(pdev,
+							     IORESOURCE_MEM, 1);
+
+		if (ctl) {
+			isp->camctl = devm_ioremap(&pdev->dev, ctl->start,
+						   resource_size(ctl));
+			if (!isp->camctl) {
+				ret = -ENOMEM;
+				goto error;
+			}
+		}
+		ret = of_reserved_mem_device_init(&pdev->dev);
+		if (ret && ret != -ENODEV)
+			goto error;
+	}
+
 	ret = isp_get_clocks(isp);
 	if (ret < 0)
 		goto error;
 
-	ret = clk_enable(isp->clock[ISP_CLK_CAM_ICK]);
+	/* prepared too: the common clock framework refuses an unprepared enable */
+	ret = clk_prepare_enable(isp->clock[ISP_CLK_CAM_ICK]);
 	if (ret < 0)
 		goto error;
 
@@ -2344,7 +2436,7 @@ static int isp_probe(struct platform_device *pdev)
 	dev_info(isp->dev, "Revision %d.%d found\n",
 		 (isp->revision & 0xf0) >> 4, isp->revision & 0x0f);
 
-	clk_disable(isp->clock[ISP_CLK_CAM_ICK]);
+	clk_disable_unprepare(isp->clock[ISP_CLK_CAM_ICK]);
 
 	if (__omap3isp_get(isp, false) == NULL) {
 		ret = -ENODEV;
@@ -2375,7 +2467,16 @@ static int isp_probe(struct platform_device *pdev)
 		isp->mmio_base[i] =
 			isp->mmio_base[0] + isp_res_maps[m].offset[i];
 
-	for (i = OMAP3_ISP_IOMEM_CSIPHY2; i < OMAP3_ISP_IOMEM_LAST; i++)
+	/*
+	 * RapuYama: the camera's CCP2 receiver is a second CCP2 block at
+	 * ISP+0x200 (Symbian's campdd DCamPddIspCcp, input CSIA); the one at
+	 * +0x400 is only used for memory reads there
+	 */
+	if (isp->rapuyama)
+		isp->mmio_base[OMAP3_ISP_IOMEM_CCP2] = isp->mmio_base[0] + 0x200;
+
+	for (i = OMAP3_ISP_IOMEM_CSIPHY2;
+	     !isp->rapuyama && i < OMAP3_ISP_IOMEM_LAST; i++)
 		isp->mmio_base[i] =
 			isp->mmio_base[OMAP3_ISP_IOMEM_CSI2A_REGS1]
 			+ isp_res_maps[m].offset[i];
@@ -2444,9 +2545,11 @@ error_isp:
 	isp_xclk_cleanup(isp);
 	__omap3isp_put(isp, false);
 error:
+	if (isp->rapuyama)
+		of_reserved_mem_device_release(isp->dev);
 	mutex_destroy(&isp->isp_mutex);
 error_release_isp:
-	kfree(isp);
+	kvfree(isp);
 
 	return ret;
 }
@@ -2466,6 +2569,7 @@ MODULE_DEVICE_TABLE(platform, omap3isp_id_table);
 
 static const struct of_device_id omap3isp_of_table[] = {
 	{ .compatible = "ti,omap3-isp" },
+	{ .compatible = "nokia,rapuyama-isp" },
 	{ },
 };
 MODULE_DEVICE_TABLE(of, omap3isp_of_table);

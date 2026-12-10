@@ -184,6 +184,15 @@ struct isp_device {
 	struct regmap *syscon;
 	u32 syscon_offset;
 	u32 phy_type;
+	/*
+	 * Nokia RapuYama (E72): an OMAP3630 ISP (revision 15.0) with the CCP2
+	 * receiver only - no CSI2 receivers, no CSI PHYs, no system control
+	 * module - and its MMU left in bypass. camctl is one control word
+	 * outside the ISP (phys 0x20033038).
+	 */
+	bool rapuyama;
+	void __iomem *camctl;
+	struct clk *cam_gate;	/* RapuYama: the camera clock gate (cgc) */
 
 	struct dma_iommu_mapping *mapping;
 

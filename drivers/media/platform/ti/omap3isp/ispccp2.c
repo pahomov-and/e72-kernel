@@ -134,6 +134,12 @@ static void ccp2_pwr_cfg(struct isp_ccp2_device *ccp2)
 {
 	struct isp_device *isp = to_isp_device(ccp2);
 
+	/* RapuYama: Symbian runs the receiver with SYSCONFIG 0x1000 (no standby) */
+	if (isp->rapuyama) {
+		isp_reg_writel(isp, 0x1000, OMAP3_ISP_IOMEM_CCP2,
+			       ISPCCP2_SYSCONFIG);
+		return;
+	}
 	isp_reg_writel(isp, ISPCCP2_SYSCONFIG_MSTANDBY_MODE_SMART |
 			((isp->revision == ISP_REVISION_15_0 && isp->autoidle) ?
 			  ISPCCP2_SYSCONFIG_AUTO_IDLE : 0),
@@ -219,8 +225,10 @@ static int ccp2_phyif_config(struct isp_ccp2_device *ccp2,
 		ISPCCP2_CTRL_IO_OUT_SEL_MASK, buscfg->ccp2_mode);
 	BIT_SET(val, ISPCCP2_CTRL_INV_SHIFT, ISPCCP2_CTRL_INV_MASK,
 		buscfg->strobe_clk_pol);
+	/* RapuYama: Symbian's campdd writes CTRL 0x116, VP clock polarity 0 */
 	BIT_SET(val, ISPCCP2_CTRL_VP_CLK_POL_SHIFT,
-		ISPCCP2_CTRL_VP_CLK_POL_MASK, buscfg->vp_clk_pol);
+		ISPCCP2_CTRL_VP_CLK_POL_MASK,
+		isp->rapuyama ? 0 : buscfg->vp_clk_pol);
 	isp_reg_writel(isp, val, OMAP3_ISP_IOMEM_CCP2, ISPCCP2_CTRL);
 
 	val = isp_reg_readl(isp, OMAP3_ISP_IOMEM_CCP2, ISPCCP2_CTRL);
@@ -257,9 +265,16 @@ static void ccp2_vp_config(struct isp_ccp2_device *ccp2,
 
 	/* ISPCCP2_CTRL Video port */
 	val = isp_reg_readl(isp, OMAP3_ISP_IOMEM_CCP2, ISPCCP2_CTRL);
-	val |= ISPCCP2_CTRL_VP_ONLY_EN;	/* Disable the memory write port */
+	/* RapuYama: Symbian leaves the memory write port bit clear (CTRL 0x117) */
+	if (!isp->rapuyama)
+		val |= ISPCCP2_CTRL_VP_ONLY_EN;	/* Disable the memory write port */
 
-	if (isp->revision == ISP_REVISION_15_0) {
+	/*
+	 * RapuYama: revision 15.0, but its CCP2 has the 2.0 register layout
+	 * (campdd: CTRL 0x116 = VP_OUT_CTRL 1, LC0 format at bit 3); bits
+	 * 31:15 of CTRL read back 0
+	 */
+	if (isp->revision == ISP_REVISION_15_0 && !isp->rapuyama) {
 		vpclk_div = clamp_t(unsigned int, vpclk_div, 1, 65536);
 		vpclk_div = min(ISPCCP2_VPCLK_FRACDIV / vpclk_div, 65535U);
 		BIT_SET(val, ISPCCP2_CTRL_VPCLK_DIV_SHIFT,
@@ -301,7 +316,7 @@ static void ccp2_lcx_config(struct isp_ccp2_device *ccp2,
 	val = isp_reg_readl(isp, OMAP3_ISP_IOMEM_CCP2, ISPCCP2_LCx_CTRL(0))
 			    | (ISPCCP2_LCx_CTRL_REGION_EN); /* Region */
 
-	if (isp->revision == ISP_REVISION_15_0) {
+	if (isp->revision == ISP_REVISION_15_0 && !isp->rapuyama) {
 		/* CRC */
 		BIT_SET(val, ISPCCP2_LCx_CTRL_CRC_SHIFT_15_0,
 			ISPCCP2_LCx_CTRL_CRC_MASK,
@@ -316,6 +331,9 @@ static void ccp2_lcx_config(struct isp_ccp2_device *ccp2,
 
 		BIT_SET(val, ISPCCP2_LCx_CTRL_FORMAT_SHIFT,
 			ISPCCP2_LCx_CTRL_FORMAT_MASK, format);
+		/* RapuYama: campdd always sets bit 16 (0x10002 | format << 3) */
+		if (isp->rapuyama)
+			val |= BIT(16);
 	}
 	isp_reg_writel(isp, val, OMAP3_ISP_IOMEM_CCP2, ISPCCP2_LCx_CTRL(0));
 
@@ -347,6 +365,7 @@ static void ccp2_lcx_config(struct isp_ccp2_device *ccp2,
  */
 static int ccp2_if_configure(struct isp_ccp2_device *ccp2)
 {
+	struct isp_device *isp = to_isp_device(ccp2);
 	struct isp_pipeline *pipe = to_isp_pipeline(&ccp2->subdev.entity);
 	const struct isp_bus_cfg *buscfg;
 	struct v4l2_mbus_framefmt *format;
@@ -367,14 +386,19 @@ static int ccp2_if_configure(struct isp_ccp2_device *ccp2)
 	if (ret < 0)
 		return ret;
 
-	ccp2_vp_config(ccp2, buscfg->bus.ccp2.vpclk_div + 1);
+	/*
+	 * RapuYama: Symbian's video port divider (CTRL 0x117: VP_OUT_CTRL 1,
+	 * i.e. 2); with 1 the CCDC sampled the port at 3/4 of its pixels
+	 */
+	ccp2_vp_config(ccp2, isp->rapuyama ? 2 : buscfg->bus.ccp2.vpclk_div + 1);
 
 	v4l2_subdev_call(sensor, sensor, g_skip_top_lines, &lines);
 
 	format = &ccp2->formats[CCP2_PAD_SINK];
 
 	ccp2->if_cfg.data_start = lines;
-	ccp2->if_cfg.crc = buscfg->bus.ccp2.crc;
+	/* RapuYama: no CRC (Symbian's LC0_CTRL 0x200b3) */
+	ccp2->if_cfg.crc = isp->rapuyama ? 0 : buscfg->bus.ccp2.crc;
 	ccp2->if_cfg.format = format->code;
 	ccp2->if_cfg.data_size = format->height;
 
@@ -1157,7 +1181,7 @@ int omap3isp_ccp2_init(struct isp_device *isp)
 			ccp2->vdds_csib = NULL;
 		}
 		ccp2->phy = &isp->isp_csiphy2;
-	} else if (isp->revision == ISP_REVISION_15_0) {
+	} else if (isp->revision == ISP_REVISION_15_0 && !isp->rapuyama) {
 		ccp2->phy = &isp->isp_csiphy1;
 	}
 
