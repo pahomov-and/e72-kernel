@@ -7,6 +7,7 @@
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 
 #define HS_STAT 0x08
@@ -113,6 +114,30 @@ static int ry_hs_reset(struct ry_hs *hs)
 	return 0;
 }
 
+/*
+ * Per port setup, isasw hal_i2c_hsi2c.c FUN_c63efc18(port) (E72 091.003;
+ * E6 FUN_c62ee62c): a CGC mux field, two gate bits (set registers, the same
+ * gates as the port's clock resource), a pad bit (clear register) and, for
+ * port 2, the pin mux of its SDA/SCL pads (clear, then set). Port 3 is the
+ * charger bus (0x20032500), port 2 the GPS5350 (0x20032300, I2C1 on the
+ * schematic).
+ */
+struct ry_hs_port {
+	u32 port;
+	u32 cgc34_mask, cgc34_val;	/* cgc + 0x34, read-modify-write */
+	u32 cgc_d4, cgc_b4;		/* cgc + 0xd4 / 0xb4: set bits */
+	u32 pads38;			/* pads + 0x38: clear bit */
+	u32 mux_clr, mux_set;		/* pin mux + 0x8 / + 0x4 */
+};
+
+static const struct ry_hs_port ry_hs_ports[] = {
+	{ .port = 2, .cgc34_mask = 0xe000, .cgc34_val = 0x6000, .cgc_d4 = 0x80,
+	  .cgc_b4 = 0x20, .pads38 = 0x400, .mux_clr = 0x07700000,
+	  .mux_set = 0x01100000 },
+	{ .port = 3, .cgc34_mask = 0x1c00, .cgc34_val = 0x0c00, .cgc_d4 = 0x01,
+	  .cgc_b4 = 0x40, .pads38 = 0x800 },
+};
+
 #ifdef CONFIG_ARCH_RAPUYAMA
 int rapuyama_safe_readl(const void __iomem *addr, u32 *val);
 #else
@@ -126,13 +151,22 @@ static int rapuyama_safe_readl(const void __iomem *addr, u32 *val)
 static int ry_hs_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
+	const struct ry_hs_port *p = NULL;
 	struct resource *res;
 	struct clk *clk;
 	struct ry_hs *hs;
-	void __iomem *cgc, *pads, *pll;
+	void __iomem *cgc, *pads, *pll, *mux = NULL;
 	unsigned long flags;
-	u32 st;
+	u32 st, port = 3;
 	int ret;
+
+	/* nokia,hs-port: the isasw port number, 3 when absent (older dtbs) */
+	of_property_read_u32(dev->of_node, "nokia,hs-port", &port);
+	for (unsigned int i = 0; i < ARRAY_SIZE(ry_hs_ports); i++)
+		if (ry_hs_ports[i].port == port)
+			p = &ry_hs_ports[i];
+	if (!p)
+		return dev_err_probe(dev, -EINVAL, "unknown hs i2c port %u\n", port);
 
 	hs = devm_kzalloc(dev, sizeof(*hs), GFP_KERNEL);
 	if (!hs)
@@ -155,14 +189,26 @@ static int ry_hs_probe(struct platform_device *pdev)
 	pll = devm_ioremap(dev, res->start, resource_size(res));
 	if (!cgc || !pads || !pll)
 		return -ENOMEM;
-	/* FUN_c62ee62c(3) followed by the full FUN_c62ee6c2(3) power path */
+	if (p->mux_clr || p->mux_set) {
+		res = platform_get_resource(pdev, IORESOURCE_MEM, 4);
+		if (!res)
+			return dev_err_probe(dev, -EINVAL, "port %u needs its pin mux\n", port);
+		mux = devm_ioremap(dev, res->start, resource_size(res));
+		if (!mux)
+			return -ENOMEM;
+	}
+	/* FUN_c62ee62c(port) followed by the full FUN_c62ee6c2(port) power path */
 	local_irq_save(flags);
-	st = readl(cgc + 0x34) & ~0x1c00;
+	st = readl(cgc + 0x34) & ~p->cgc34_mask;
 	writel(st, cgc + 0x34);
-	writel(st | 0xc00, cgc + 0x34);
-	writel(1, cgc + 0xd4);
-	writel(0x40, cgc + 0xb4);
-	writel(0x800, pads + 0x38);
+	writel(st | p->cgc34_val, cgc + 0x34);
+	writel(p->cgc_d4, cgc + 0xd4);
+	writel(p->cgc_b4, cgc + 0xb4);
+	if (mux) {
+		writel(p->mux_clr, mux + 0x8);
+		writel(p->mux_set, mux + 0x4);
+	}
+	writel(p->pads38, pads + 0x38);
 	local_irq_restore(flags);
 	/* retain the shared ACCPLL configuration; only clear power-down */
 	writel(0x8000, cgc + 0x88);
@@ -173,7 +219,7 @@ static int ry_hs_probe(struct platform_device *pdev)
 	if (IS_ERR(clk))
 		return dev_err_probe(dev, PTR_ERR(clk), "no interface clock\n");
 	udelay(10);
-	dev_info(dev, "hs i2c port 3: clocks and pads ready\n");
+	dev_info(dev, "hs i2c port %u: clocks and pads ready\n", port);
 	ret = rapuyama_safe_readl(hs->base + HS_STAT, &st);
 	if (ret)
 		return dev_err_probe(dev, ret, "controller is not accessible\n");
@@ -197,7 +243,7 @@ static int ry_hs_probe(struct platform_device *pdev)
 	hs->adap.dev.parent = dev;
 	hs->adap.dev.of_node = dev->of_node;
 	hs->adap.retries = 2;
-	strscpy(hs->adap.name, "RapuYama HS I2C port 3", sizeof(hs->adap.name));
+	snprintf(hs->adap.name, sizeof(hs->adap.name), "RapuYama HS I2C port %u", port);
 	i2c_set_adapdata(&hs->adap, hs);
 	ret = devm_i2c_add_adapter(dev, &hs->adap);
 	if (!ret)
