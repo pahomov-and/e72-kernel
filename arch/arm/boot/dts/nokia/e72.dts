@@ -33,6 +33,14 @@
 	compatible = "nokia,e72", "nokia,rapuyama";
 	model = "Nokia E72 RM-530 (RapuYama)";
 
+	/* fixed bus numbers: /dev/i2c-1 (charger, codec, lights) stays port 3
+	 * now that port 2 (GPS) is there too */
+	aliases {
+		i2c0 = &i2c0;
+		i2c1 = &i2c3;
+		i2c2 = &i2c2;
+	};
+
 	chosen {
 		bootargs = "earlycon=ramcon,0x17000000 keep_bootcon console=ttyNULL loglevel=8 ignore_loglevel panic=10 nohlt e6.idle=1 clk_ignore_unused pd_ignore_unused cma=0 e6.usbsh e6.nogui e6.swd=1 e6.lowmem=0 e6.root=/dev/mmcblk0p2 g_cdc.host_addr=02:e7:20:00:00:01 g_cdc.dev_addr=02:e7:20:00:00:02";
 	};
@@ -103,6 +111,24 @@
 		compatible = "nokia,rapuyama-e72-vibra";
 	};
 
+	/* hs i2c port 2 (isasw hal_i2c_hsi2c.c, I2C1 on the schematic): the TI
+	 * GPS5350 (N6200) in I2C mode, data ready on GPSInt. The modem firmware
+	 * drives it (AI2 protocol); resource 0x12 (EHwClkI2C2) holds the two
+	 * gates isasw switches on for this port. The fifth reg is the pin mux of
+	 * its SDA/SCL pads */
+	i2c2: i2c@20032300 {
+		compatible = "nokia,rapuyama-hs-i2c";
+		reg = <0x20032300 0x80>, <0x20033000 0x100>,
+		      <0x20031a00 0x40>, <0x2003264c 0x4>,
+		      <0x20031840 0x10>;
+		clocks = <&cgc 0x12>;
+		clock-names = "ick";
+		clock-frequency = <100000>;
+		nokia,hs-port = <2>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+	};
+
 	i2c3: i2c@20032500 {
 		compatible = "nokia,rapuyama-hs-i2c";
 		reg = <0x20032500 0x80>, <0x20033000 0x100>,
@@ -110,6 +136,7 @@
 		clocks = <&cgc 0x13>;
 		clock-names = "ick";
 		clock-frequency = <100000>;
+		nokia,hs-port = <3>;
 		#address-cells = <1>;
 		#size-cells = <0>;
 
