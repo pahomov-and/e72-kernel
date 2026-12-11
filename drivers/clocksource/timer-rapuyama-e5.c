@@ -52,8 +52,12 @@
  * So an event is programmed by writing the delta to +0x24. The write takes
  * effect at once, also when WFI follows directly (probed: 50 ms events wake
  * the cpu on time).
- * Open: with one-shot mode AND WFI idle the wl1251 stalls (it gets no more
- * interrupts until WFI is switched off again), so this stays opt-in.
+ * With one-shot mode AND WFI idle an edge interrupt of the wl1251 got lost
+ * and the WLAN stalled (no more interrupts until WFI was switched off again);
+ * as a level interrupt (Symbian's way) it works. So this stays opt-in: the E72
+ * dts turns it on (e6.oneshot=1, since 2026-12-12) together with the level
+ * irq. Measured there: the tick irq from 1000/s to ~150/s without the modem
+ * runtime, the WLAN associated at 18 s of uptime, the clock on time.
  */
 #define TICK_RATE	7680000
 #define TICK_MIN_DELTA	768		/* 100 us */

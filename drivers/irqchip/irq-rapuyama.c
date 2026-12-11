@@ -520,7 +520,10 @@ static int __init rapuyama_intc_of_init(struct device_node *node,
 /*
  * the 10 ms ack poll wakes the cpu 100 times a second and defeats the
  * one-shot tick. The E72 resets came from PA_SWD (secure_wdt.c bridge), not
- * from this IPC; 0 = arm the lines once and stop polling (to be tested).
+ * from this IPC; 0 = arm the lines once and stop polling. The E72 dts sets 0
+ * (irq_rapuyama.sec_poll_ms=0): set at run time on a phone with the modem up,
+ * no reset in 7 min (past the ~210 s of the old bug), registration and GPRS
+ * kept working; then booted with it.
  * Note: +0x0c is the enable state (it equals what was written to +0x10 in
  * test11, also after the ~0 write to +0x14 left +0x18 untouched), so the
  * "en" read from +0x18 at init is not Symbian's enabled set.
