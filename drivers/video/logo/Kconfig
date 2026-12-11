@@ -30,6 +30,13 @@ config LOGO_LINUX_CLUT224
 	bool "Standard 224-color Linux logo"
 	default y
 
+config LOGO_E72_CLUT224
+	bool "Small 224-color Linux logo (27x27, for 320x240 screens)"
+	help
+	  The standard Linux logo scaled down to a third, for small screens
+	  such as the Nokia E72's 320x240, where the 80x80 one fills a third
+	  of the height. It replaces the standard logo when both are set.
+
 config LOGO_DEC_CLUT224
 	bool "224-color Digital Equipment Corporation Linux logo"
 	depends on MACH_DECSTATION || ALPHA
