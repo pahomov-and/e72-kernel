@@ -3215,6 +3215,80 @@ int vt_kmsg_redirect(int new)
  * The console must be locked when we get here.
  */
 
+/*
+ * vt.kmsg_color=1: kernel messages in colour on the console, as dmesg --color shows them: the time stamp
+ * green, the source before the first ": " (subsystem, driver, device) cyan, the text of a line that says
+ * "error" or "fail" red, "warn" yellow, the rest in the console's colour. Each line is looked at when it
+ * starts; a run of one colour goes to the driver as one con_putcs() (fbcon draws a run in the colour of its
+ * first character).
+ */
+static bool kmsg_color;
+module_param(kmsg_color, bool, 0644);
+
+static struct {
+	unsigned int pos;	/* column within the line, 0 = a line starts */
+	unsigned int time_end;	/* the time stamp: [0, time_end) */
+	unsigned int source_end;	/* the source: [time_end, source_end) */
+	u8 text;		/* the text's colour, 0 = the console's */
+} kmsg_line;
+
+static bool kmsg_line_has(const char *b, unsigned int n, const char *word)
+{
+	unsigned int w = strlen(word);
+
+	for (unsigned int i = 0; i + w <= n; i++)
+		if (!strncasecmp(b + i, word, w))
+			return true;
+	return false;
+}
+
+/* b: the line's first character, count: what is left of the message */
+static void kmsg_line_start(const char *b, unsigned int count)
+{
+	unsigned int n = 0, t = 0;
+
+	while (n < count && b[n] != '\n')
+		n++;
+	if (n && b[0] == '[') {
+		while (t < n && t < 24 && b[t] != ']')
+			t++;
+		t = t < n && b[t] == ']' ? t + 1 : 0;
+	}
+	kmsg_line.time_end = t;
+	kmsg_line.source_end = t;
+	while (t < n && b[t] == ' ')
+		t++;
+	for (unsigned int i = t; i + 1 < n && i < t + 48; i++)
+		if (b[i] == ':' && b[i + 1] == ' ') {
+			kmsg_line.source_end = i;
+			break;
+		}
+	/* VGA colour numbers: 12 light red, 14 yellow */
+	kmsg_line.text = kmsg_line_has(b, n, "error") || kmsg_line_has(b, n, "fail") ? 12 :
+			 kmsg_line_has(b, n, "warn") ? 14 : 0;
+}
+
+static u8 kmsg_attr(struct vc_data *vc, const char *b, unsigned int count)
+{
+	unsigned int pos;
+	u8 fg;
+
+	if (!kmsg_color || !vc->vc_can_do_color)
+		return vc->vc_attr;
+	if (!kmsg_line.pos)
+		kmsg_line_start(b, count);
+	pos = kmsg_line.pos++;
+	if (pos < kmsg_line.time_end)
+		fg = 10;	/* light green */
+	else if (pos < kmsg_line.source_end)
+		fg = 11;	/* light cyan */
+	else if (kmsg_line.text)
+		fg = kmsg_line.text;
+	else
+		return vc->vc_attr;
+	return (vc->vc_attr & 0xf0) | fg;
+}
+
 static void vt_console_print(struct console *co, const char *b, unsigned count)
 {
 	struct vc_data *vc = vc_cons[fg_console].d;
@@ -3223,6 +3297,7 @@ static void vt_console_print(struct console *co, const char *b, unsigned count)
 	const ushort *start;
 	ushort start_x, cnt;
 	int kmsg_console;
+	u8 attr, run_attr = 0;
 
 	WARN_CONSOLE_UNLOCKED();
 
@@ -3268,11 +3343,22 @@ static void vt_console_print(struct console *co, const char *b, unsigned count)
 			cr(vc);
 			start = (ushort *)vc->vc_pos;
 			start_x = vc->state.x;
+			if (c == ASCII_LINEFEED)
+				kmsg_line.pos = 0;
 			if (c == ASCII_LINEFEED || c == ASCII_CAR_RET)
 				continue;
 		}
+		attr = kmsg_attr(vc, b - 1, count + 1);
+		if (cnt && attr != run_attr) {	/* a new colour: the run so far goes out first */
+			if (con_is_visible(vc))
+				vc->vc_sw->con_putcs(vc, start, cnt, vc->state.y, start_x);
+			cnt = 0;
+			start = (ushort *)vc->vc_pos;
+			start_x = vc->state.x;
+		}
+		run_attr = attr;
 		vc_uniscr_putc(vc, c);
-		scr_writew((vc->vc_attr << 8) + c, (unsigned short *)vc->vc_pos);
+		scr_writew((attr << 8) + c, (unsigned short *)vc->vc_pos);
 		notify_write(vc, c);
 		cnt++;
 		if (vc->state.x == vc->vc_cols - 1) {
