@@ -9,10 +9,4 @@
 	interrupts-extended = <&gpio 73 4>;
 };
 
-&{/soc/keypad@20031900} {
-	/* one level-low interrupt per row for rapuyama_e5_keypad.irq=1 (off by
-	 * default). numbers are the logical irq pins: 119/120/121 -> 101/102/103.
-	 * 8 = IRQ_TYPE_LEVEL_LOW. not yet run on the device */
-	interrupts-extended = <&gpio 26 8>, <&gpio 101 8>, <&gpio 35 8>, <&gpio 24 8>,
-			      <&gpio 102 8>, <&gpio 103 8>, <&gpio 38 8>, <&gpio 36 8>;
-};
+/* the keypad row interrupts moved to e72.dts (2026-12-11) */

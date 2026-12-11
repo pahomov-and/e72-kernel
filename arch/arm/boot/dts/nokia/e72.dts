@@ -44,8 +44,10 @@
 	chosen {
 		/* console=tty0: the kernel log and the logo on the screen (fbcon) until e72shell puts the VT in
 		 * graphics mode; the last console= (ttyNULL) stays /dev/console for init. fbcon font MINI4x6: 80x40
-		 * on 320x240 (6x8, 53x30, is built in too); vt.kmsg_color: the log in colour (drivers/tty/vt/vt.c) */
-		bootargs = "earlycon=ramcon,0x17000000 keep_bootcon console=tty0 console=ttyNULL fbcon=font:MINI4x6 vt.kmsg_color=1 loglevel=8 ignore_loglevel panic=10 nohlt e6.idle=1 clk_ignore_unused pd_ignore_unused cma=0 e6.usbsh e6.nogui e6.swd=1 e6.lowmem=0 e6.root=/dev/mmcblk0p2 g_cdc.host_addr=02:e7:20:00:00:01 g_cdc.dev_addr=02:e7:20:00:00:02";
+		 * on 320x240 (6x8, 53x30, is built in too); vt.kmsg_color: the log in colour (drivers/tty/vt/vt.c).
+		 * rapuyama_e5_keypad.irq=1: the keyboard waits for a row interrupt instead of scanning every
+		 * 20 ms (the row lines are below) */
+		bootargs = "earlycon=ramcon,0x17000000 keep_bootcon console=tty0 console=ttyNULL fbcon=font:MINI4x6 vt.kmsg_color=1 rapuyama_e5_keypad.irq=1 loglevel=8 ignore_loglevel panic=10 nohlt e6.idle=1 clk_ignore_unused pd_ignore_unused cma=0 e6.usbsh e6.nogui e6.swd=1 e6.lowmem=0 e6.root=/dev/mmcblk0p2 g_cdc.host_addr=02:e7:20:00:00:01 g_cdc.dev_addr=02:e7:20:00:00:02";
 	};
 
 	/delete-node/ memory@11600000;
@@ -87,8 +89,15 @@
 /* E72 keyboard: 8 rows x 7 columns, pins and scan table from ekeyb.dll's data
  * (c8009a28 / c8009a68), 8 keys checked on the phone 2026-11-18.
  * side keys (checked 2026-12-04, were F1/F3/F8): volume up 4,3, volume down
- * 5,6, voice key 7,6 (KEY_VOICECOMMAND) */
+ * 5,6, voice key 7,6 (KEY_VOICECOMMAND).
+ * Row interrupts (used with rapuyama_e5_keypad.irq=1): one level-low line per
+ * row, numbered as the gpio irq block does (logical pins: 119/120/121 ->
+ * 101/102/103). Symbian's kernel binds the same rows (RAM dump 2026-12-07:
+ * gpio 26 -> intc 342, 119 -> 303, 35 -> 351, 24 -> 340, 120 -> 304,
+ * 121 -> 305, 38 -> 354, 36 -> 352). 8 = IRQ_TYPE_LEVEL_LOW */
 &{/soc/keypad@20031900} {
+	interrupts-extended = <&gpio 26 8>, <&gpio 101 8>, <&gpio 35 8>, <&gpio 24 8>,
+			      <&gpio 102 8>, <&gpio 103 8>, <&gpio 38 8>, <&gpio 36 8>;
 	nokia,row-gpios = /bits/ 8 <26 119 35 24 120 121 38 36>;
 	nokia,col-gpios = /bits/ 8 <61 60 59 58 62 57 56>;
 	linux,keymap = <0x00000010 0x00010011 0x00020012 0x00030013 0x00040014 0x00050015 0x00060016 0x0100001e 0x0101001f 0x01020020 0x01030021 0x01040022 0x01050023 0x01060024 0x0200002c 0x0201002d 0x0202002e 0x0203002f 0x02040030 0x02050031 0x02060032 0x03000017 0x03010018 0x03020019 0x0303001d 0x03040028 0x03050001 0x0306000f 0x04000025 0x04010026 0x0402000e 0x04030073 0x0404002a 0x0405003c 0x04060038 0x05000033 0x05010034 0x0502001c 0x0503007d 0x0504006b 0x05050027 0x05060072 0x06000064 0x06010039 0x0602003e 0x0603003f 0x06040040 0x06050041 0x06060061 0x07000067 0x0701006c 0x07020069 0x0703006a 0x0704001c 0x07060246>;
@@ -176,8 +185,14 @@
  * from userspace over /dev/i2c-0. Also on this bus (found by reading the ID
  * registers, 2026-12-06): the LIS302DL accelerometer at 0x1d (WHO_AM_I 0x3b)
  * and the AK8974 magnetometer at 0x0f (WIA 0x48). Both are already powered
- * (VAUX2 / VAUX1 left on by Symbian); no interrupt lines yet, the drivers
- * poll. */
+ * (VAUX2 / VAUX1 left on by Symbian).
+ * Their interrupt lines, found 2026-12-11 by flipping each output's polarity
+ * and watching the raw state of the gpio irq block (Symbian binds none of
+ * them, it polls both): LIS302DL INT1 = gpio 12, INT2 = gpio 44; AK8974
+ * DRDY = gpio 40, INT = gpio 41. Rising edges counted on the phone: INT1 and
+ * INT2 10/10 polarity flips, DRDY 20/20 forced measurements.
+ * st_accel takes INT1 as its data-ready trigger (iio buffer), ak8974 waits for
+ * DRDY instead of polling its status. 1 = IRQ_TYPE_EDGE_RISING */
 &{/soc} {
 	i2c0: i2c@20032200 {
 		compatible = "nokia,rapuyama-i2c";
@@ -192,11 +207,13 @@
 		accelerometer@1d {
 			compatible = "st,lis302dl";
 			reg = <0x1d>;
+			interrupts-extended = <&gpio 12 1>;
 		};
 
 		magnetometer@f {
 			compatible = "asahi-kasei,ak8974";
 			reg = <0x0f>;
+			interrupts-extended = <&gpio 40 1>;
 		};
 	};
 };
