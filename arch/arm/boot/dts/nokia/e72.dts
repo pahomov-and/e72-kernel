@@ -42,7 +42,10 @@
 	};
 
 	chosen {
-		bootargs = "earlycon=ramcon,0x17000000 keep_bootcon console=ttyNULL loglevel=8 ignore_loglevel panic=10 nohlt e6.idle=1 clk_ignore_unused pd_ignore_unused cma=0 e6.usbsh e6.nogui e6.swd=1 e6.lowmem=0 e6.root=/dev/mmcblk0p2 g_cdc.host_addr=02:e7:20:00:00:01 g_cdc.dev_addr=02:e7:20:00:00:02";
+		/* console=tty0: the kernel log and the logo on the screen (fbcon) until e72shell puts the VT in
+		 * graphics mode; the last console= (ttyNULL) stays /dev/console for init. fbcon font MINI4x6: 80x40
+		 * on 320x240 (6x8, 53x30, is built in too); vt.kmsg_color: the log in colour (drivers/tty/vt/vt.c) */
+		bootargs = "earlycon=ramcon,0x17000000 keep_bootcon console=tty0 console=ttyNULL fbcon=font:MINI4x6 vt.kmsg_color=1 loglevel=8 ignore_loglevel panic=10 nohlt e6.idle=1 clk_ignore_unused pd_ignore_unused cma=0 e6.usbsh e6.nogui e6.swd=1 e6.lowmem=0 e6.root=/dev/mmcblk0p2 g_cdc.host_addr=02:e7:20:00:00:01 g_cdc.dev_addr=02:e7:20:00:00:02";
 	};
 
 	/delete-node/ memory@11600000;
