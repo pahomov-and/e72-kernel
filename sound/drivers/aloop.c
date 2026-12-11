@@ -67,6 +67,14 @@ static bool coherent_buffers;
 module_param(coherent_buffers, bool, 0444);
 MODULE_PARM_DESC(coherent_buffers, "Coherent DMA buffers instead of vmalloc ones (for cache-aliasing CPUs).");
 
+/*
+ * Coherent buffers are allocated once, at load, while memory is still free, and a stream's buffer is capped to
+ * that size: allocated at every open they need physically contiguous pages, which a small device with fragmented
+ * memory may not have (Nokia E72: espeak-ng opened by Navit got ENOMEM, "Out of memory", most of the time).
+ * 128 KiB is 0.68 s of 48 kHz stereo S16.
+ */
+#define LOOPBACK_COHERENT_BYTES (128 * 1024)
+
 #define NO_PITCH 100000
 
 #define CABLE_VALID_PLAYBACK	BIT(SNDRV_PCM_STREAM_PLAYBACK)
@@ -1326,6 +1334,11 @@ static int loopback_open(struct snd_pcm_substream *substream)
 		runtime->hw = loopback_pcm_hardware;
 	else
 		runtime->hw = cable->hw;
+	if (coherent_buffers) {
+		/* no larger than the buffer allocated at load */
+		runtime->hw.buffer_bytes_max = min_t(size_t, runtime->hw.buffer_bytes_max, LOOPBACK_COHERENT_BYTES);
+		runtime->hw.period_bytes_max = min_t(size_t, runtime->hw.period_bytes_max, LOOPBACK_COHERENT_BYTES / 2);
+	}
 
 	spin_lock_irq(&cable->lock);
 	cable->streams[substream->stream] = dpcm;
@@ -1376,7 +1389,8 @@ static int loopback_pcm_new(struct loopback *loopback,
 	snd_pcm_set_ops(pcm, SNDRV_PCM_STREAM_PLAYBACK, &loopback_pcm_ops);
 	snd_pcm_set_ops(pcm, SNDRV_PCM_STREAM_CAPTURE, &loopback_pcm_ops);
 	if (coherent_buffers)
-		snd_pcm_set_managed_buffer_all(pcm, SNDRV_DMA_TYPE_DEV, loopback->card->dev, 0, 0);
+		snd_pcm_set_managed_buffer_all(pcm, SNDRV_DMA_TYPE_DEV, loopback->card->dev,
+					       LOOPBACK_COHERENT_BYTES, LOOPBACK_COHERENT_BYTES);
 	else
 		snd_pcm_set_managed_buffer_all(pcm, SNDRV_DMA_TYPE_VMALLOC, NULL, 0, 0);
 
