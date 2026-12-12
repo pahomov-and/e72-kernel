@@ -47,12 +47,12 @@
 		 * on 320x240 (6x8, 53x30, is built in too); vt.kmsg_color: the log in colour (drivers/tty/vt/vt.c).
 		 * rapuyama_e5_keypad.irq=1: the keyboard waits for a row interrupt instead of scanning every
 		 * 20 ms (the row lines are below).
-		 * e6.oneshot=1: the tick timer (timer-rapuyama-e5.c) as a one-shot clock event, so the CPU sleeps
-		 * in WFI until the next timer instead of waking 1000 times a second (NO_HZ_IDLE, high-res
-		 * timers). Goes with the level interrupt of the wl1251 below: an edge got lost in long WFI and
-		 * the WLAN stalled. irq_rapuyama.sec_poll_ms=0: the 10 ms ack poll of the INTC's secondary bank
-		 * would wake it 100 times a second; armed once instead (2026-12-12: no reset, the modem works) */
-		bootargs = "earlycon=ramcon,0x17000000 keep_bootcon console=tty0 console=ttyNULL fbcon=font:MINI4x6 vt.kmsg_color=1 rapuyama_e5_keypad.irq=1 e6.oneshot=1 irq_rapuyama.sec_poll_ms=0 loglevel=8 ignore_loglevel panic=10 nohlt e6.idle=1 clk_ignore_unused pd_ignore_unused cma=0 e6.usbsh e6.nogui e6.swd=1 e6.lowmem=0 e6.root=/dev/mmcblk0p2 g_cdc.host_addr=02:e7:20:00:00:01 g_cdc.dev_addr=02:e7:20:00:00:02";
+		 * Not set (tried 2026-12-12, docs idle-power.md): e6.oneshot=1, the tick as a one-shot clock
+		 * event (tick irqs 1000/s -> ~150/s without the modem runtime), with the wl1251 and INT1 as
+		 * level interrupts and irq_rapuyama.sec_poll_ms=0. The first such boot lost the SIM link 7 min
+		 * after registration (no call); back to the periodic tick until that is understood (the modem
+		 * runtime and the SIM guard were only ever tested with 1 ms timer granularity) */
+		bootargs = "earlycon=ramcon,0x17000000 keep_bootcon console=tty0 console=ttyNULL fbcon=font:MINI4x6 vt.kmsg_color=1 rapuyama_e5_keypad.irq=1 loglevel=8 ignore_loglevel panic=10 nohlt e6.idle=1 clk_ignore_unused pd_ignore_unused cma=0 e6.usbsh e6.nogui e6.swd=1 e6.lowmem=0 e6.root=/dev/mmcblk0p2 g_cdc.host_addr=02:e7:20:00:00:01 g_cdc.dev_addr=02:e7:20:00:00:02";
 	};
 
 	/delete-node/ memory@11600000;
@@ -197,10 +197,8 @@
  * DRDY = gpio 40, INT = gpio 41. Rising edges counted on the phone: INT1 and
  * INT2 10/10 polarity flips, DRDY 20/20 forced measurements.
  * st_accel takes INT1 as its data-ready trigger (iio buffer), ak8974 waits for
- * DRDY instead of polling its status. INT1 as a level (4 = IRQ_TYPE_LEVEL_HIGH):
- * the one-shot tick allows long WFI, where an edge can get lost (the wl1251's
- * did), and a lost edge would stall the buffer for good. ak8974 takes edges
- * only (1 = IRQ_TYPE_EDGE_RISING); a lost one costs a read its timeout */
+ * DRDY instead of polling its status. 1 = IRQ_TYPE_EDGE_RISING (with a one-shot
+ * tick INT1 should become a level, 4: an edge can get lost in long WFI) */
 &{/soc} {
 	i2c0: i2c@20032200 {
 		compatible = "nokia,rapuyama-i2c";
@@ -215,7 +213,7 @@
 		accelerometer@1d {
 			compatible = "st,lis302dl";
 			reg = <0x1d>;
-			interrupts-extended = <&gpio 12 4>;
+			interrupts-extended = <&gpio 12 1>;
 		};
 
 		magnetometer@f {
@@ -415,14 +413,4 @@
 			};
 		};
 	};
-};
-
-/* WLAN: the wl1251's interrupt (gpio 73) as a level interrupt, the way Symbian's
- * WLAN driver runs the pin (mode 0 + polarity high, masked in the isr, unmasked
- * after the deferred work; wl1251 spi.c masks it until irq_work ran). With the
- * one-shot tick an edge got lost in long WFI and the chip then held its line
- * high for ever (NathansLab, e72-level.dts until 2026-12-12). 4 =
- * IRQ_TYPE_LEVEL_HIGH */
-&{/soc/spi@20020600/wifi@0} {
-	interrupts-extended = <&gpio 73 4>;
 };

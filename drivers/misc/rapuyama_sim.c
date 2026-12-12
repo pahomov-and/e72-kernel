@@ -55,8 +55,11 @@ struct isi_sim_adc { __u32 channel, value; };
 #define SIM_IRQ_FIRST	0xb1
 #define SIM_IRQ_RX	3	/* 0xb4: RX level above the threshold (register 0x14) */
 
-/* the guard tick (one jiffy at HZ=1000: the clock event has no one-shot mode here) and how
- * long it keeps running after the last sign of a transaction */
+/* the guard tick (one jiffy at HZ=1000 with the periodic tick: hrtimers expire from the tick) and
+ * how long it keeps running after the last sign of a transaction. Keep 500 us: set to 1 ms on
+ * 2026-12-12, the modem then did not start twice in a row (e72rt exited 30 s after its start; then
+ * the MTC server never answered, the radio stayed off), both fine again with 500 us. 1 ms on the
+ * periodic tick can expire a tick late (1-2 ms apart, the FIFO fills in ~2.5 ms) */
 #define SIM_GUARD_PERIOD_NS	(500 * NSEC_PER_USEC)
 #define SIM_GUARD_IDLE_MS	500
 
