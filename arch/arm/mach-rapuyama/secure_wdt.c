@@ -5,10 +5,13 @@
 #include <linux/io.h>
 #include <linux/kernel.h>
 #include <linux/memblock.h>
+#include <linux/moduleparam.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_fdt.h>
 #include <linux/slab.h>
 #include <linux/sizes.h>
+#include <linux/soc/rapuyama-swd.h>
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
 #include <asm/cacheflush.h>
@@ -19,12 +22,16 @@
 
 #include "lowmem.h"
 
+#undef MODULE_PARAM_PREFIX
+#define MODULE_PARAM_PREFIX "rapuyama_swd."
+
 #define ISAH_PHYS	RY_TOP(0x1f0f1000)
 #define ISAH_MAGIC	0x48415349
 #define ISAH_L1		0x400		/* word offset of the kernel L1 copy */
 #define GUEST_VIRT	0xc6800000
 #define CODE_PHYS	0x10480000
 #define CODE_SIZE	0x70000
+#define DSP_PHYS	0x10200000	/* E72: the modem's DSP images (flash TOC), below ISASW's code */
 #define IDENT_ATTR	0x1c0e
 
 /* one firmware image: everything below was checked against its dump */
@@ -353,17 +360,198 @@ void __init rapuyama_swd_reserve(void)
 	swd_keep_state = ok ? 1 : -1;
 }
 
+/*
+ * The pet below runs with interrupts off: 5.0 ms at 597 MHz, ~15 ms at 192 MHz (the SIM bridge's
+ * stall record, 2026-12-13). The SIM controller's 32-byte receive FIFO lasts ~2.5 ms of a card reply
+ * (10-14 bytes/ms); a reply arriving during the pet overflows it and the modem firmware loses the SIM
+ * until reboot (e72-linux rec 20261213-008, a 14.6 ms gap at 192 MHz). The SIM bridge (a module)
+ * installs a hold hook: it waits until the card is quiet and holds new card commands for the pet.
+ */
+static void (*swd_hold)(bool hold);
+static DEFINE_MUTEX(swd_hold_lock);
+
+void rapuyama_swd_set_hold(void (*hold)(bool hold))
+{
+	mutex_lock(&swd_hold_lock);
+	swd_hold = hold;
+	mutex_unlock(&swd_hold_lock);
+}
+EXPORT_SYMBOL_GPL(rapuyama_swd_set_hold);
+
+void rapuyama_swd_quiet(bool on)
+{
+	if (on) {
+		mutex_lock(&swd_hold_lock);
+		if (swd_hold)
+			swd_hold(true);
+	} else {
+		if (swd_hold)
+			swd_hold(false);
+		mutex_unlock(&swd_hold_lock);
+	}
+}
+
+/* a pet (or a debugfs sleep's hold) is on: the deep idle keeps off the shared stack and table */
+bool rapuyama_swd_busy(void)
+{
+	return mutex_is_locked(&swd_hold_lock);
+}
+
+int rapuyama_swd_guest(struct rapuyama_guest *g)
+{
+	if (!swd || !swd_pgd)
+		return -ENODEV;
+	g->pgd = swd_pgd;
+	g->ttbr = swd->pgd;
+	g->context = swd->guest_context;
+	g->prrr = swd->guest_prrr;
+	g->nmrr = swd->guest_nmrr;
+	g->sctlr = swd->guest_sctlr;
+	g->sp = swd->guest_sp;
+	return 0;
+}
+
+/*
+ * Modem words patched by Linux, hidden from the pets (E72, 2026-12-28). The secure world checks the
+ * modem's DSP code in RAM during the pets, in passes of 52 pets (~3 h): the first ~9 pets of a pass
+ * take ~0.4 ms, the other ~43 take 14-60 ms. A pass that read a changed word resets the whole phone
+ * inside its last pet (pet 42, 94, 146... of a Linux boot), however late the word was changed. So
+ * each pet writes the original value back right before PA_SWD and the patch again when it returns:
+ * with interrupts off, the DSP runs its original code only for the length of the pet. Deep idle's
+ * PA sleeps (deep_sleep.c) leave the words patched.
+ * Use: echo "<pa> <original> <patched>" (hex) > /sys/module/rapuyama_swd/parameters/patch writes the
+ * patch over either value and hides it from then on (again with the same values: patched again);
+ * reading lists the words. Only the modem's DSP images (DSP_PHYS..CODE_PHYS), up to SWD_PATCH_MAX words.
+ */
+#define SWD_PATCH_MAX	4
+
+struct swd_patch {
+	u32 pa, orig, patched;
+	void __iomem *va;
+	bool hidden;
+};
+
+static struct swd_patch swd_patches[SWD_PATCH_MAX];
+static unsigned int swd_npatches;
+static u32 swd_hid_pets;	/* pets that hid a word */
+
+/* interrupts off, around the PA_SWD call; returns the number of words hidden or patched back */
+static unsigned int swd_hide(bool hide)
+{
+	unsigned int i, n = 0;
+
+	for (i = 0; i < swd_npatches; i++) {
+		struct swd_patch *p = &swd_patches[i];
+
+		if (hide) {
+			p->hidden = readl(p->va) == p->patched;
+			if (p->hidden) {
+				writel(p->orig, p->va);
+				n++;
+			}
+		} else if (p->hidden) {
+			p->hidden = false;
+			/* the modem may have reloaded its code meanwhile: patch only the original */
+			if (readl(p->va) == p->orig)
+				writel(p->patched, p->va);
+			n++;
+		}
+	}
+	if (n)
+		mb();	/* in RAM before PA_SWD reads it, before the DSP runs on */
+	return n;
+}
+
+static int swd_patch_set(const char *val, const struct kernel_param *kp)
+{
+	struct swd_patch p = {};
+	unsigned int i;
+	u32 now;
+	int ret = 0;
+
+	if (sscanf(val, "%x %x %x", &p.pa, &p.orig, &p.patched) != 3 ||
+	    (p.pa & 3) || p.orig == p.patched)
+		return -EINVAL;
+	if (p.pa < DSP_PHYS || p.pa >= CODE_PHYS)
+		return -EINVAL;		/* RAM only, never a register */
+	if (!swd)
+		return -ENODEV;		/* no pets: nothing would hide it */
+	mutex_lock(&swd_hold_lock);	/* not during a pet */
+	for (i = 0; i < swd_npatches; i++)
+		if (swd_patches[i].pa == p.pa)
+			break;
+	if (i < swd_npatches) {
+		if (swd_patches[i].orig != p.orig || swd_patches[i].patched != p.patched) {
+			ret = -EEXIST;
+			goto out;
+		}
+		p.va = swd_patches[i].va;
+	} else if (swd_npatches == SWD_PATCH_MAX) {
+		ret = -ENOSPC;
+		goto out;
+	} else {
+		p.va = ioremap(p.pa, 4);
+		if (!p.va) {
+			ret = -ENOMEM;
+			goto out;
+		}
+	}
+	now = readl(p.va);
+	if (now != p.orig && now != p.patched) {
+		if (i == swd_npatches)
+			iounmap(p.va);
+		ret = -EIO;
+		goto out;
+	}
+	writel(p.patched, p.va);
+	if (i == swd_npatches)
+		swd_patches[swd_npatches++] = p;
+	pr_info("rapuyama-swd: pa %08x %08x -> %08x, hidden from the pets\n",
+		p.pa, now, p.patched);
+out:
+	mutex_unlock(&swd_hold_lock);
+	return ret;
+}
+
+static int swd_patch_get(char *buf, const struct kernel_param *kp)
+{
+	unsigned int i;
+	int n = 0;
+
+	mutex_lock(&swd_hold_lock);
+	for (i = 0; i < swd_npatches; i++) {
+		struct swd_patch *p = &swd_patches[i];
+
+		n += scnprintf(buf + n, PAGE_SIZE - n, "%08x %08x %08x now %08x\n",
+			       p->pa, p->orig, p->patched, readl(p->va));
+	}
+	n += scnprintf(buf + n, PAGE_SIZE - n, "hidden in %u of %u pets\n",
+		       swd_hid_pets, swd_calls);
+	mutex_unlock(&swd_hold_lock);
+	return n;
+}
+
+static const struct kernel_param_ops swd_patch_ops = {
+	.set = swd_patch_set,
+	.get = swd_patch_get,
+};
+module_param_cb(patch, &swd_patch_ops, NULL, 0600);
+
 static void swd_ping(struct work_struct *work)
 {
 	u32 *pgd;
 	u32 ttbr0, ttbcr, code_pa, data_pa, ci, di, old_code, old_data;
 	unsigned long flags;
+	unsigned int hid;
 	u32 timeout;
 
 	code_pa = (u32)virt_to_phys(rapuyama_swd_call);
 	data_pa = (u32)virt_to_phys(swd);
 	ci = code_pa >> 20;
 	di = data_pa >> 20;
+	mutex_lock(&swd_hold_lock);
+	if (swd_hold)
+		swd_hold(true);
 	preempt_disable();
 	local_irq_save(flags);
 	asm volatile("mrc p15, 0, %0, c2, c0, 0" : "=r"(ttbr0));
@@ -371,6 +559,9 @@ static void swd_ping(struct work_struct *work)
 	if (ttbcr & 7) {
 		local_irq_restore(flags);
 		preempt_enable();
+		if (swd_hold)
+			swd_hold(false);
+		mutex_unlock(&swd_hold_lock);
 		pr_err("rapuyama-swd: unsupported Linux TTBCR %08x\n", ttbcr);
 		return;
 	}
@@ -379,21 +570,29 @@ static void swd_ping(struct work_struct *work)
 	old_data = pgd[di];
 	pgd[ci] = (code_pa & 0xfff00000) | IDENT_ATTR;
 	pgd[di] = (data_pa & 0xfff00000) | IDENT_ATTR;
+	hid = swd_hide(true);
 	flush_cache_all();
 	local_flush_tlb_all();
 	swd->stage = 0;
 	swd->transport = ~0U;
 	swd->result = ~0U;
-	rapuyama_note("swd: call %u token %u, entering PA_SWD 0x1f\n",
-		      swd_calls + 1, swd->token);
+	rapuyama_note("swd: call %u token %u, entering PA_SWD 0x1f%s\n",
+		      swd_calls + 1, swd->token, hid ? ", patch hidden" : "");
 	((void (*)(struct swd_call *))(uintptr_t)code_pa)
 		((struct swd_call *)(uintptr_t)data_pa);
 	pgd[ci] = old_code;
 	pgd[di] = old_data;
 	flush_cache_all();
 	local_flush_tlb_all();
+	if (hid) {
+		swd_hide(false);
+		swd_hid_pets++;
+	}
 	local_irq_restore(flags);
 	preempt_enable();
+	if (swd_hold)
+		swd_hold(false);
+	mutex_unlock(&swd_hold_lock);
 
 	swd_calls++;
 	timeout = swd->response & 0xffff;
@@ -532,6 +731,8 @@ out:
 			free_pages((unsigned long)swd_pgd, 2);
 		if (swd)
 			free_page((unsigned long)swd);
+		swd_pgd = NULL;		/* no guest for deep_sleep.c, no patch to hide */
+		swd = NULL;
 		pr_err("rapuyama-swd: firmware setup rejected (%d)\n", ret);
 	}
 	return ret;
