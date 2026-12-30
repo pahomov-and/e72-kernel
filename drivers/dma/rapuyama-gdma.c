@@ -38,6 +38,7 @@
 #include <linux/of.h>
 #include <linux/of_dma.h>
 #include <linux/platform_device.h>
+#include <linux/soc/rapuyama-idle.h>
 #include <linux/slab.h>
 
 #include "virt-dma.h"
@@ -193,8 +194,11 @@ static void gdma_start_sg(struct gdma_chan *c)
  */
 static void gdma_clk_get(struct gdma_chan *c)
 {
-	if (!c->clk_on && !clk_enable(c->gd->clk))
+	if (!c->clk_on && !clk_enable(c->gd->clk)) {
 		c->clk_on = true;
+		/* a channel runs: no deep idle (mode 0 stops the system clock) */
+		rapuyama_idle_busy(RY_IDLE_GDMA, true);
+	}
 }
 
 static void gdma_clk_put(struct gdma_chan *c)
@@ -202,6 +206,7 @@ static void gdma_clk_put(struct gdma_chan *c)
 	if (c->clk_on) {
 		c->clk_on = false;
 		clk_disable(c->gd->clk);
+		rapuyama_idle_busy(RY_IDLE_GDMA, false);
 	}
 }
 

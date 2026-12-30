@@ -28,6 +28,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/poll.h>
+#include <linux/soc/rapuyama-idle.h>
 #include <linux/wait.h>
 
 #define HS_STAT 0x08
@@ -253,10 +254,13 @@ static int ry_hs_slave_open(struct inode *inode, struct file *f)
 
 		kfifo_reset(&hs->rx);
 		t = kthread_run(ry_hs_slave_thread, hs, "%s", hs->misc_name);
-		if (IS_ERR(t))
+		if (IS_ERR(t)) {
 			ret = PTR_ERR(t);
-		else
+		} else {
 			hs->poller = t;
+			/* the deep idle would gate the port's clock under the other master */
+			rapuyama_idle_busy(RY_IDLE_I2C_SLAVE, true);
+		}
 	}
 	if (!ret)
 		hs->users++;
@@ -272,6 +276,7 @@ static int ry_hs_slave_release(struct inode *inode, struct file *f)
 	if (!--hs->users) {
 		kthread_stop(hs->poller);
 		hs->poller = NULL;
+		rapuyama_idle_busy(RY_IDLE_I2C_SLAVE, false);
 		if (hs->rx_dropped || hs->rx_overruns)
 			dev_info(hs->dev, "slave: %lu bytes dropped, %lu FIFO overruns\n",
 				 hs->rx_dropped, hs->rx_overruns);

@@ -14,6 +14,7 @@
 #include <asm/irqflags.h>
 #include <asm/outercache.h>
 #include <asm/system_misc.h>
+#include <linux/soc/rapuyama-idle.h>
 
 #include "idle.h"
 
@@ -40,7 +41,7 @@
 static bool requested, ready, deep;
 static void __iomem *clock, *l2, *tick;
 static void *scratch;
-static u64 entries, skipped, wait_ns, deep_entries;
+static u64 entries, skipped, wait_ns, deep_entries, deep_sleeps;
 
 void rapuyama_idle_wfi(void *scratch, void __iomem *l2_sync, void __iomem *clock);
 
@@ -62,6 +63,8 @@ static void rapuyama_cpu_idle(void){
 		skipped++;
 		return;
 	}
+	/* mode 0 when it is on and the next event far (deep_sleep.c) */
+	if(rapuyama_deep_idle()){deep_sleeps++;return;}
 	asm volatile("mrs %0, cpsr\n\tcpsid f" : "=r"(flags) : : "memory", "cc");
 	/* power.dll's constrained path keeps the system clocks available */
 	writel_relaxed(RY_IDLE_CONSTRAINED, clock+0x144);
@@ -94,8 +97,8 @@ static int rapuyama_idle_show(struct seq_file *f, void *unused){
 	local_irq_save(flags);
 	n=entries;skip=skipped;ns=wait_ns;dn=deep_entries;
 	local_irq_restore(flags);
-	seq_printf(f, "requested %u\nready %u\nentries %llu\nskipped %llu\nwait_ns %llu\ndeep_entries %llu\n",
-		requested, READ_ONCE(ready), n, skip, ns, dn);
+	seq_printf(f, "requested %u\nready %u\nentries %llu\nskipped %llu\nwait_ns %llu\ndeep_entries %llu\ndeep_sleeps %llu\n",
+		requested, READ_ONCE(ready), n, skip, ns, dn, READ_ONCE(deep_sleeps));
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(rapuyama_idle);

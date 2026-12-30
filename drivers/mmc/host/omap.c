@@ -21,6 +21,7 @@
 #include <linux/timer.h>
 #include <linux/of.h>
 #include <linux/property.h>
+#include <linux/soc/rapuyama-idle.h>
 #include <linux/mmc/host.h>
 #include <linux/mmc/card.h>
 #include <linux/mmc/mmc.h>
@@ -197,6 +198,8 @@ static void mmc_omap_fclk_enable(struct mmc_omap_host *host, unsigned int enable
 			clk_enable(host->fclk);
 		else
 			clk_disable(host->fclk);
+		/* RapuYama: no deep idle (its MMC gates off) during a request and 100 ms after */
+		rapuyama_idle_busy(RY_IDLE_MMC, enable);
 	}
 	spin_unlock_irqrestore(&host->clk_lock, flags);
 }

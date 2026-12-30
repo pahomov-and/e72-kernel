@@ -16,6 +16,7 @@
 #include <linux/backlight.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/soc/rapuyama-idle.h>
 #include <linux/platform_device.h>
 #include <linux/soc/rapuyama-pmic.h>
 
@@ -33,12 +34,35 @@ static const struct ry_pwm ry_pwm_ch[2] = {
 	{ .reg = 0x0a, .mask = 0x007f, .shift = 0 },
 };
 
+/*
+ * A lit light (on the E72 channel 0 is the screen's) keeps the deep idle (deep_sleep.c) off: it gates
+ * the graphics clocks for each sleep. Whatever sets the level (e72-lights, the console, a crashed desktop
+ * that left it on), the screen's light on means no deep idle.
+ */
+static bool ry_lit[ARRAY_SIZE(ry_pwm_ch)];
+
+static void ry_bl_lit(const struct ry_pwm *p, bool on)
+{
+	unsigned int ch = p - ry_pwm_ch;
+
+	if (ry_lit[ch] != on) {
+		ry_lit[ch] = on;
+		rapuyama_idle_busy(RY_IDLE_SCREEN, on);
+	}
+}
+
 static int ry_bl_update(struct backlight_device *bl)
 {
 	const struct ry_pwm *p = bl_get_data(bl);
+	int level = backlight_get_brightness(bl);
+	int ret;
 
-	return rapuyama_pmic_update(GAZOO_DEV, p->reg, p->mask,
-				    backlight_get_brightness(bl) << p->shift, NULL);
+	if (level)
+		ry_bl_lit(p, true);	/* before it lights */
+	ret = rapuyama_pmic_update(GAZOO_DEV, p->reg, p->mask, level << p->shift, NULL);
+	if (!level && !ret)
+		ry_bl_lit(p, false);	/* once it is dark */
+	return ret;
 }
 
 static const struct backlight_ops ry_bl_ops = {
@@ -67,6 +91,7 @@ static int ry_bl_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret, "no pmic\n");
 	props.brightness = (v & p->mask) >> p->shift;
+	ry_bl_lit(p, props.brightness > 0);
 	snprintf(name, sizeof(name), "gazoo-pwm%u", ch);
 	bl = devm_backlight_device_register(&pdev->dev, name, &pdev->dev,
 					   (void *)p, &ry_bl_ops, &props);

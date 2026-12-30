@@ -25,6 +25,7 @@
 #include <linux/clk.h>
 #include <linux/io.h>
 #include <linux/of.h>
+#include <linux/soc/rapuyama-idle.h>
 #include <linux/slab.h>
 #include <linux/platform_data/i2c-omap.h>
 #include <linux/pm_runtime.h>
@@ -834,7 +835,13 @@ out:
 static int
 omap_i2c_xfer_irq(struct i2c_adapter *adap, struct i2c_msg msgs[], int num)
 {
-	return omap_i2c_xfer_common(adap, msgs, num, false);
+	int ret;
+
+	/* RapuYama: the deep idle gates the I2C clocks, not while a transfer waits for its irq */
+	rapuyama_idle_busy(RY_IDLE_I2C, true);
+	ret = omap_i2c_xfer_common(adap, msgs, num, false);
+	rapuyama_idle_busy(RY_IDLE_I2C, false);
+	return ret;
 }
 
 static int

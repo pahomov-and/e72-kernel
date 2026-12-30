@@ -94,6 +94,7 @@
 #include <linux/module.h>
 #include <linux/mod_devicetable.h>
 #include <linux/mutex.h>
+#include <linux/soc/rapuyama-idle.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
@@ -361,6 +362,8 @@ static bool e5d_push_dma(struct e5d *e5d, dma_addr_t src, u32 x0, u32 y0,
 		dev_err(e5d->dev, "dma clock enable failed, cpu path\n");
 		return false;
 	}
+	/* no deep idle (it gates the graphics clocks) while the frame goes out */
+	rapuyama_idle_busy(RY_IDLE_DISPLAY, true);
 	/* the cpu cache (commit copies, overlay writes) to ram */
 	dma_sync_single_for_device(e5d->dev, src + y0 * e5d->stride,
 				   h * e5d->stride, DMA_TO_DEVICE);
@@ -438,6 +441,7 @@ stop:
 		writel(readl(d + DISPC_CONTROL) & ~DISPC_CONTROL_LCDENABLE,
 		       d + DISPC_CONTROL);
 	clk_disable(e5d->dma_clk);
+	rapuyama_idle_busy(RY_IDLE_DISPLAY, false);
 	return !e5d->dma_broken && !e5d->dead;
 }
 
