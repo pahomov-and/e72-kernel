@@ -186,11 +186,13 @@ static void rapuyama_gpio_irq_mask(struct irq_data *d)
 	irq_hw_number_t hw = irqd_to_hwirq(d);
 	unsigned long flags;
 
+	/*
+	 * Only the line: the bank enable stays on. The firmware drops it once nothing is left on, but a
+	 * level line alone in its bank (wl1251, gpio 73, since the intc arms no other line of bank 2)
+	 * then fires again at every unmask: ~3000 irqs/s with no traffic, a phy0 kworker at 60-70 % CPU.
+	 */
 	spin_lock_irqsave(&ry->lock, flags);
 	writel(ry_bit(hw), ry_irq_reg(ry, hw, RY_IRQ_DIS));
-	/* firmware drops the bank enable once nothing is left on */
-	if (!readl(ry_irq_reg(ry, hw, RY_IRQ_ENABLED)))
-		writel(0, ry_irq_reg(ry, hw, RY_IRQ_BANK_EN));
 	spin_unlock_irqrestore(&ry->lock, flags);
 
 	irq_chip_mask_parent(d);
