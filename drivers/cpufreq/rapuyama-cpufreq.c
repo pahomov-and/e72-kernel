@@ -11,8 +11,12 @@
  *     wait for the lock (0x1f0 bit 3); write the PLL0 word and its control word (0x9480, 0xd400,
  *     0xd480); wait for the lock; move the CPU back to PLL0 (0x098 bit 0x10); release the hold
  *   to 192 MHz (mode 1): with 0x080 bit 0x8000 set, clear it and wait for 0x130 bit 0x4000;
- *     move the CPU to the 192 MHz source (0x094 bit 0x10); restore 0x080 bit 0x8000.
- *     PLL0 is left running here (Symbian powers it down), so going back is quick.
+ *     move the CPU to the 192 MHz source (0x094 bit 0x10); restore 0x080 bit 0x8000; power PLL0 down (0x104).
+ *
+ * PLL0 is powered down at 192 MHz as Symbian does (pll0_off=1, the default): on an E72 with the screen off,
+ * 192 MHz, the modem runtime stopped, 5 rounds of PLL0 on / off by hand gave ~6 mA less (2-9 mA a round, always
+ * less), nothing stopped. Going back up powers it on and waits for its lock first, with interrupts on (the CPU
+ * runs from the 192 MHz source meanwhile); only the move itself is done with them off, as before.
  *
  * There is no core voltage step (power_resources has no voltage resource, only clocks). The
  * cpufreq core rescales loops_per_jiffy (uniprocessor), the system timer is not CPU clocked.
@@ -23,10 +27,12 @@
 #include <linux/cpufreq.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
+#include <linux/soc/rapuyama-swd.h>
 
 #define PLL0_CFG	0x04	/* in the 0x20032600 window */
 #define PLL0_CTL	0x0c	/* 16-bit writes */
@@ -41,6 +47,7 @@
 #define SRC_192		0x10
 #define HOLD_SET	0x0a4
 #define HOLD_CLR	0x0a8
+#define PD_SET		0x104
 #define PD_CLR		0x108
 #define PD_PLL0		0x80
 #define STAT130		0x130
@@ -49,6 +56,10 @@
 #define STAT_PLL0_LOCK	0x08
 
 static void __iomem *pll, *cgc;
+
+static bool pll0_off = true;
+module_param(pll0_off, bool, 0644);
+MODULE_PARM_DESC(pll0_off, "power PLL0 down while the CPU runs at 192 MHz (as Symbian)");
 
 static struct cpufreq_frequency_table rapuyama_freqs[] = {
 	{ .driver_data = 0,		.frequency = 192000 },
@@ -138,11 +149,33 @@ out:
 	return ret;
 }
 
+/* PLL0 on and locked, with interrupts on (the CPU is on the 192 MHz source); the first time the lock time is logged */
+static void pll0_power_up(void)
+{
+	ktime_t t0 = ktime_get();
+	u32 v;
+
+	writel(PD_PLL0, cgc + PD_CLR);
+	if (readl_poll_timeout(cgc + STAT, v, v & STAT_PLL0_LOCK, 10, 20000))
+		pr_warn("rapuyama-cpufreq: PLL0 did not lock after power up\n");
+	else
+		pr_info_once("rapuyama-cpufreq: PLL0 up and locked in %lld us\n", ktime_us_delta(ktime_get(), t0));
+}
+
 static int rapuyama_cpufreq_target_index(struct cpufreq_policy *policy, unsigned int index)
 {
 	unsigned long flags;
 	int ret = 0;
 
+	/*
+	 * A move between 450 and 597 MHz relocks PLL0 with interrupts off: 2.7-3.3 ms, longer than the
+	 * SIM's RX FIFO lasts (~2.5 ms). Under ondemand (the screen on: ~20000 switches in 25 min) one
+	 * of them in the middle of a card reply lost the SIM until a reboot (2026-12-15, kernel #48).
+	 * As for the secure watchdog pet: wait for a quiet card and hold its next command meanwhile.
+	 */
+	rapuyama_swd_quiet(true);
+	if (rapuyama_freqs[index].driver_data && (readl(cgc + SRC) & SRC_192))
+		pll0_power_up();
 	local_irq_save(flags);
 	if (rapuyama_freqs[index].driver_data)
 		ret = to_pll0(rapuyama_freqs[index].driver_data);
@@ -151,6 +184,9 @@ static int rapuyama_cpufreq_target_index(struct cpufreq_policy *policy, unsigned
 	local_irq_restore(flags);
 	if (ret)
 		pr_err("rapuyama-cpufreq: PLL0 did not lock, the CPU stays at 192 MHz\n");
+	if (!rapuyama_freqs[index].driver_data && READ_ONCE(pll0_off) && (readl(cgc + SRC) & SRC_192))
+		writel(PD_PLL0, cgc + PD_SET);	/* the CPU has left it */
+	rapuyama_swd_quiet(false);
 	return ret;
 }
 
@@ -158,6 +194,13 @@ static int rapuyama_cpufreq_init(struct cpufreq_policy *policy)
 {
 	policy->freq_table = rapuyama_freqs;
 	policy->cpuinfo.transition_latency = 1000 * 1000;	/* ns, generous */
+	/*
+	 * ondemand's sampling interval: by default 1.5 x that latency, floored at two ticks (2 ms). It then
+	 * switched up to ~200 times a second with the screen on, each move between 450 and 597 MHz with
+	 * interrupts off for ~3 ms (PLL0 relock), and its sampling woke the CPU as often (2026-12-15).
+	 * 50 ms: ~2 switches a second, the desktop still speeds up within a frame or two.
+	 */
+	policy->transition_delay_us = 50 * USEC_PER_MSEC;
 	policy->cur = rapuyama_cpufreq_get(policy->cpu);
 	return 0;
 }
