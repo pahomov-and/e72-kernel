@@ -41,6 +41,7 @@
  * battery poweroff keeps the real voltage
  */
 #include <linux/devm-helpers.h>
+#include <linux/ktime.h>
 #include <linux/kernel.h>
 #include <linux/math64.h>
 #include <linux/mod_devicetable.h>
@@ -133,6 +134,8 @@ struct ry_bat_cal {
 	u16 off_mv;
 	bool ibat;	/* gazoo current meter, E5 only so far */
 	u16 ibat_mohm;	/* battery + path resistance for the load sag */
+	u32 full_uah;	/* the gauge: the charge of 100 % on the ocv curve's scale (charge_full until set) */
+	u32 design_uah;	/* the battery's rated capacity (charge_full_design) */
 };
 
 static const struct ry_bat_cal e6_cal = {
@@ -184,9 +187,30 @@ static const struct ry_bat_cal e72_cal = {
 	.off_mv = 3300,
 	.ibat = true,
 	.ibat_mohm = 140,
+	.full_uah = 1060000,	/* the em_batmon5 table: 0 -> 1060 mAh over its curve */
+	.design_uah = 1500000,	/* BP-4L */
 };
 
 static const struct ry_bat_cal *cal = &e6_cal;
+
+/*
+ * The gauge (gauge=1, where there is a current meter and Linux charges: E72). The % from the voltage alone
+ * jumps and wanders: it may move at most 1 % a minute, catches up after a charge (46 -> 31 % in 20 min at
+ * 3.80 V, seen), and in the flat middle of the curve (2 mV per %) any load error shows. Here the charge is
+ * counted from the meter (q, on the ocv curve's scale: 0 = its 0 %, full_uah = its 100 %), and the voltage
+ * only pulls it back slowly, where it means something: on a light load (under 250 mA), 20 min after any
+ * charging (the voltage is raised), the faster the steeper the curve is there (~30 min at 10 mV per % and
+ * steeper, ~2.5 h in the flat middle). The low battery power off stays on the voltage. charge_full can be
+ * written: userspace (e72-linux e72-battery) puts there what it measured on this battery.
+ */
+static bool gauge = true;
+module_param(gauge, bool, 0644);
+MODULE_PARM_DESC(gauge, "count the charge from the current meter (0: the % from the voltage alone)");
+
+#define GAUGE_LIGHT_UA		250000
+#define GAUGE_RELAX_MS		(1200 * 1000)
+#define GAUGE_TAU_S		1800
+#define GAUGE_IN_UA		20000	/* more than this into the battery: it is charging */
 
 static int ry_bat_vbat_mv(int *mv)
 {
@@ -274,6 +298,26 @@ static int ry_bat_capacity(int mv)
 	return 100;
 }
 
+/* the same in 0.1 %, and the curve's slope there in mV per % (a flat step counts as steep: 100) */
+static int ry_bat_capacity10(int mv, int *slope)
+{
+	const struct ry_ocv *ocv = cal->ocv;
+	unsigned int i;
+
+	*slope = 100;
+	if (mv <= ocv[0].mv)
+		return 0;
+	for (i = 1; i < cal->ocv_n; i++)
+		if (mv < ocv[i].mv) {
+			int dp = ocv[i].pct - ocv[i - 1].pct, dv = ocv[i].mv - ocv[i - 1].mv;
+
+			if (dp > 0)
+				*slope = dv / dp;
+			return ocv[i - 1].pct * 10 + dp * 10 * (mv - ocv[i - 1].mv) / dv;
+		}
+	return 1000;
+}
+
 #define PCT_HOLD	60
 #define PCT_SETTLE	20	/* first ~20 s: % may still go up (meter warming up) */
 #define OFF_POLLS	30	/* ~30 s below off_mv */
@@ -288,6 +332,13 @@ struct ry_bat {
 	int pct, hold;
 	int low;	/* polls in a row below cal->off_mv */
 	int end_pct, start_pct;	/* charge limit (bq2415x stops at end, starts again at or below start) */
+	/* the gauge */
+	bool gauge_ready;	/* q set from the voltage */
+	s64 q_uas;		/* the charge, uA s */
+	u32 full_uah;
+	ktime_t q_t;
+	u32 relax_ms;		/* since charge last went in */
+	int dips;		/* samples in a row left out of ocv16 (transmit bursts) */
 };
 
 
@@ -301,8 +352,73 @@ static int ry_bat_ocv(int mv)
 	return mv - ua / 1000 * cal->ibat_mohm / 1000;
 }
 
+/*
+ * the battery takes charge: a charger in and the meter not showing a discharge. With the charge limit reached
+ * (or the bq2415x off) the charger stays in but the phone runs from the battery: then the % has to follow the
+ * voltage down, else it sticks at the limit while the battery drains, and charging, which starts again at the
+ * start threshold, never does (seen on an E72: 85 % for 6 h on USB at -78 mA, 4044 -> 3740 mV)
+ */
+#define IBAT_DISCHARGE_UA	(-20000)
+
+static bool ry_bat_taking_charge(struct ry_bat *rb)
+{
+	int ua;
+
+	if (!rb->charger)
+		return false;
+	return !cal->ibat || ry_bat_current(&ua) || ua > IBAT_DISCHARGE_UA;
+}
+
+static bool ry_bat_gauge_on(void)
+{
+	return gauge && cal->ibat && !cal->no_charging && cal->full_uah;
+}
+
+/* the voltage says pct10 (0.1 %): the charge from it */
+static void ry_bat_gauge_set(struct ry_bat *rb, int ocv)
+{
+	int slope;
+
+	rb->q_uas = div_s64((s64)rb->full_uah * 3600 * ry_bat_capacity10(ocv, &slope), 1000);
+	rb->q_t = ktime_get();
+	rb->gauge_ready = true;
+}
+
+/* one poll of the gauge: count the meter's current, let the voltage (ocv, averaged) pull, report the % */
+static void ry_bat_gauge(struct ry_bat *rb, int ocv, int ua)
+{
+	s64 full = (s64)rb->full_uah * 3600, dt_ms;
+	ktime_t now = ktime_get();
+	int slope, p10, want;
+	bool in = ua > GAUGE_IN_UA;
+
+	dt_ms = ktime_ms_delta(now, rb->q_t);
+	rb->q_t = now;
+	if (dt_ms <= 0 || dt_ms > 10000)
+		dt_ms = 1000;	/* a stall: count one poll */
+	rb->q_uas += div_s64((s64)ua * dt_ms, 1000);
+	if (in)
+		rb->relax_ms = 0;
+	else if (rb->relax_ms < GAUGE_RELAX_MS)
+		rb->relax_ms += dt_ms;
+	if (rb->relax_ms >= GAUGE_RELAX_MS && abs(ua) < GAUGE_LIGHT_UA) {
+		p10 = ry_bat_capacity10(ocv, &slope);
+		rb->q_uas += div_s64((div_s64(full * p10, 1000) - rb->q_uas) * clamp(slope, 1, 10) * dt_ms,
+				     10LL * GAUGE_TAU_S * 1000);
+	}
+	rb->q_uas = clamp_t(s64, rb->q_uas, 0, full);
+	want = div64_s64(rb->q_uas * 100 + full / 2, full);	/* full (uA s) is past 32 bits */
+	/* with the current only, or 3 % against it (the voltage pulled): no flicker */
+	if (want != rb->pct && ((in && want > rb->pct) || (!in && want < rb->pct) || abs(want - rb->pct) >= 3)) {
+		rb->pct = want;
+		power_supply_changed(rb->bat);
+	}
+}
+
 static void ry_bat_track(struct ry_bat *rb)
 {
+	bool up;
+	int ua;
 	int mv, ocv, want;
 
 	if (ry_bat_vbat_mv(&mv))
@@ -329,7 +445,31 @@ static void ry_bat_track(struct ry_bat *rb)
 		}
 		return;
 	}
-	rb->ocv16 += ocv - rb->ocv16 / 16;
+	/*
+	 * a sample in a GSM transmit burst reads 40-50 mV low with nothing of it in the meter's 5 s current: leave
+	 * it out of the average (seen in the e72-battery history, one minute in five); a real drop is taken after
+	 * 10 such samples in a row
+	 */
+	if (ocv * 16 < rb->ocv16 - 25 * 16 && rb->dips < 10) {
+		rb->dips++;
+	} else {
+		rb->dips = 0;
+		rb->ocv16 += ocv - rb->ocv16 / 16;
+	}
+	if (ry_bat_gauge_on() && !ry_bat_current(&ua)) {
+		if (!rb->gauge_ready) {
+			ry_bat_gauge_set(rb, rb->ocv16 / 16);
+			rb->relax_ms = rb->charger ? 0 : GAUGE_RELAX_MS;
+		}
+		ry_bat_gauge(rb, rb->ocv16 / 16, ua);
+		return;
+	}
+	rb->gauge_ready = false;
+	if (rb->pct < 0 || rb->pct > 100) {	/* never shown: take the voltage's at once */
+		rb->pct = ry_bat_capacity(rb->ocv16 / 16);
+		power_supply_changed(rb->bat);
+		return;
+	}
 	want = ry_bat_capacity(rb->ocv16 / 16);
 	if (cal->no_charging) {
 		/* more than 5 % off: close half the gap now, no hold */
@@ -354,7 +494,8 @@ static void ry_bat_track(struct ry_bat *rb)
 		rb->hold--;
 		return;
 	}
-	if ((rb->charger && want > rb->pct) || (!rb->charger && want < rb->pct)) {
+	up = ry_bat_taking_charge(rb);
+	if ((up && want > rb->pct) || (!up && want < rb->pct)) {
 		rb->pct += want > rb->pct ? 1 : -1;
 		rb->hold = PCT_HOLD;
 		power_supply_changed(rb->bat);
@@ -425,6 +566,24 @@ static int ry_bat_get(struct power_supply *psy, enum power_supply_property psp,
 			return -EINVAL;
 		ret = ry_bat_current(&val->intval);
 		break;
+	case POWER_SUPPLY_PROP_CHARGE_NOW: {
+		struct ry_bat *rb = power_supply_get_drvdata(psy);
+
+		if (!rb->gauge_ready || !ry_bat_gauge_on())
+			return -ENODATA;
+		val->intval = div_s64(rb->q_uas, 3600);
+		break;
+	}
+	case POWER_SUPPLY_PROP_CHARGE_FULL:
+		if (!cal->full_uah)
+			return -ENODATA;
+		val->intval = ((struct ry_bat *)power_supply_get_drvdata(psy))->full_uah;
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
+		if (!cal->design_uah)
+			return -ENODATA;
+		val->intval = cal->design_uah;
+		break;
 	default:
 		return -EINVAL;
 	}
@@ -440,7 +599,10 @@ static const enum power_supply_property ry_bat_props[] = {
 	POWER_SUPPLY_PROP_TEMP,
 	POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD,
 	POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
-	POWER_SUPPLY_PROP_CURRENT_NOW,	/* last: left out without cal->ibat */
+	POWER_SUPPLY_PROP_CURRENT_NOW,	/* the last 4: left out without cal->ibat */
+	POWER_SUPPLY_PROP_CHARGE_NOW,
+	POWER_SUPPLY_PROP_CHARGE_FULL,
+	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
 };
 
 /*
@@ -465,6 +627,14 @@ static int ry_bat_set(struct power_supply *psy, enum power_supply_property psp,
 			return -EINVAL;
 		rb->start_pct = val->intval;
 		break;
+	case POWER_SUPPLY_PROP_CHARGE_FULL:
+		/* what userspace measured on this battery; the % stays where it was */
+		if (!cal->full_uah || val->intval < 100000 || val->intval > 5000000)
+			return -EINVAL;
+		if (rb->gauge_ready)
+			rb->q_uas = div_s64(rb->q_uas * val->intval, rb->full_uah);
+		rb->full_uah = val->intval;
+		break;
 	default:
 		return -EINVAL;
 	}
@@ -475,7 +645,8 @@ static int ry_bat_set(struct power_supply *psy, enum power_supply_property psp,
 static int ry_bat_writeable(struct power_supply *psy, enum power_supply_property psp)
 {
 	return psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD ||
-	       psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD;
+	       psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD ||
+	       psp == POWER_SUPPLY_PROP_CHARGE_FULL;
 }
 
 static struct power_supply_desc ry_bat_desc = {
@@ -551,8 +722,9 @@ static int ry_bat_probe(struct platform_device *pdev)
 	rb->pct = ry_bat_capacity(mv);
 	if (cal->ibat_mohm)
 		rb->settle = PCT_SETTLE;
+	rb->full_uah = cal->full_uah;
 	if (!cal->ibat)
-		ry_bat_desc.num_properties = ARRAY_SIZE(ry_bat_props) - 1;
+		ry_bat_desc.num_properties = ARRAY_SIZE(ry_bat_props) - 4;
 	cfg.drv_data = rb;
 	rb->bat = devm_power_supply_register(&pdev->dev, &ry_bat_desc, &cfg);
 	if (IS_ERR(rb->bat))
