@@ -234,6 +234,10 @@ static void rapuyama_intc_unmask(struct irq_data *d)
 	writel_relaxed(d->hwirq, intc_base + INTC_IRQ_UNMASK);
 }
 
+/* DEBUG deep sleep (mach-rapuyama/deep_sleep.c): the first hardware lines taken once this is set (1..4) */
+u32 rapuyama_intc_catch;
+u32 rapuyama_intc_caught[4];
+
 static struct irq_chip rapuyama_intc_chip = {
 	.name		= "rapuyama-intc",
 	.irq_mask	= rapuyama_intc_mask,
@@ -284,6 +288,10 @@ static void __exception_irq_entry rapuyama_intc_handle_irq(struct pt_regs *regs)
 	 */
 	while ((hw = readl_relaxed(intc_base + INTC_IRQ_NUM)) != INTC_NONE) {
 		pr_info_once("rapuyama-intc: first irq hwirq=%u\n", hw);
+		if (unlikely(READ_ONCE(rapuyama_intc_catch))) {	/* DEBUG deep sleep: what woke the core */
+			rapuyama_intc_caught[rapuyama_intc_catch - 1] = hw;
+			WRITE_ONCE(rapuyama_intc_catch, rapuyama_intc_catch < 4 ? rapuyama_intc_catch + 1 : 0);
+		}
 
 		if (unlikely(hw >= INTC_NR_IRQS)) {
 			if (intc_bad_in_row < 16)
@@ -432,24 +440,39 @@ static int __init rapuyama_intc_of_init(struct device_node *node,
 
 		for (b = 0; b < INTC_SEC_BANKS; b++) {
 			void __iomem *bank = intc_sec + b * INTC_SEC_STRIDE;
-			u32 en, raw;
+			u32 en, pend, raw;
 
 			/*
-			 * log what Symbian left ENABLED here before we mask it:
-			 * +0x18 enabled mask, +0x08 raw state, +0x04 bank enable.
-			 * one of these enabled lines is the modem/CMT inter-processor
-			 * interrupt we must keep servicing (masking it = the modem
-			 * resets the SoC after its supervision timeout, the ~210 s bug).
+			 * log what Symbian left here before we mask it: +0x0c
+			 * enabled lines, +0x18 pending flags (ack +0x20 clears
+			 * them, not for a level line that is still active),
+			 * +0x08 raw state, +0x04 bank enable. One of the enabled
+			 * lines may be the modem/CMT inter-processor interrupt
+			 * (the ~210 s bug on the E6).
 			 */
-			en = readl_relaxed(bank + 0x18);
+			en = readl_relaxed(bank + 0x0c);
+			pend = readl_relaxed(bank + 0x18);
 			raw = readl_relaxed(bank + 0x08);
-			rapuyama_note("e6: intc sec bank %d: en=%08x raw=%08x bank_en=%08x\n",
-				      b, en, raw, readl_relaxed(bank + 0x04));
-			/* remember Symbian's enabled set, minus lines asserting right
-			 * now (those are the continuous storm sources we must not
-			 * re-enable). the rest - incl the periodic modem IPC - get
-			 * serviced later once boot is past the storm window. */
-			sec_svc[b] = en & ~raw;
+			rapuyama_note("e6: intc sec bank %d: en=%08x pend=%08x raw=%08x bank_en=%08x\n",
+				      b, en, pend, raw, readl_relaxed(bank + 0x04));
+			/*
+			 * re-armed later exactly as Symbian had it. Arming the
+			 * pending flags instead (+0x18 & ~+0x08, nearly every
+			 * line) kept the modem DSP awake for good: some enabled
+			 * lines of bank 4 (0x20033500, all of its flags pending)
+			 * hold it out of sleep (CGC+0x120 bit 4 stays set).
+			 */
+			/*
+			 * except GPIO 152 (bank 4 bit 24, main line 275): its
+			 * handler is the modem firmware's (c63f195b on the E72),
+			 * which never runs under Linux. Low at the handoff as
+			 * under Symbian, the pin goes high later; its pending
+			 * level then ends every core power-down (deep_sleep.c)
+			 * after ~1.9 ms.
+			 */
+			if (b == 4)
+				en &= ~BIT(24);
+			sec_svc[b] = en;
 
 			writel_relaxed(INTC_NONE, bank + INTC_SEC_DIS);
 			n = INTC_NR_IRQS;
@@ -511,8 +534,8 @@ static int __init rapuyama_intc_of_init(struct device_node *node,
  * interrupt on one of these banks and expects it serviced; Symbian services it,
  * and if it stops the modem resets the whole SoC (the ~210 s bug). We disabled
  * all bank lines at init to kill a boot storm; here, once boot is well past the
- * storm window, we re-enable the lines Symbian had on (minus the ones that were
- * asserting at init = storm sources) and ACK them every 10 ms, which is the
+ * storm window, we re-enable the lines Symbian had on (+0x0c at init) and ACK
+ * them every 10 ms, which is the
  * "APE is alive and serviced your IPC" signal. ACK is a background poll so it
  * works even if the aggregate main line gets masked.
  */
@@ -525,8 +548,8 @@ static int __init rapuyama_intc_of_init(struct device_node *node,
  * no reset in 7 min (past the ~210 s of the old bug), registration and GPRS
  * kept working; then booted with it.
  * Note: +0x0c is the enable state (it equals what was written to +0x10 in
- * test11, also after the ~0 write to +0x14 left +0x18 untouched), so the
- * "en" read from +0x18 at init is not Symbian's enabled set.
+ * test11, also after the ~0 write to +0x14 left +0x18 untouched); +0x18
+ * holds pending flags, not Symbian's enabled set.
  */
 static unsigned int sec_poll_ms = 10;
 module_param(sec_poll_ms, uint, 0644);
@@ -545,8 +568,8 @@ static void rapuyama_sec_work_fn(struct work_struct *w)
 				writel_relaxed(sec_svc[b],
 					       intc_sec + b * INTC_SEC_STRIDE + 0x10);
 		sec_on = true;
-		rapuyama_note("e6: intc sec service armed %08x %08x %08x %08x %08x\n",
-			      sec_svc[0], sec_svc[1], sec_svc[2], sec_svc[3], sec_svc[4]);
+		pr_info("rapuyama-intc: secondary banks armed as Symbian left them: %08x %08x %08x %08x %08x\n",
+			sec_svc[0], sec_svc[1], sec_svc[2], sec_svc[3], sec_svc[4]);
 	}
 
 	for (b = 0; b < INTC_SEC_BANKS; b++) {
