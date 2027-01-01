@@ -22,6 +22,8 @@
  * write cmd reg and powered the phone off)
  *
  * Restart (optional third reg, rebootdriver.ldd): write 2 to 0x20033114.
+ * With the optional fifth reg (0x40000014) the whole sequence of Symbian's
+ * own reboot runs first, see rapuyama_wdt_restart().
  *
  * Both run from the moment symbian booted us, so the device is marked as
  * running and the watchdog core keeps it fed until userspace takes over.
@@ -41,6 +43,10 @@
 #include <linux/spinlock.h>
 #include <linux/watchdog.h>
 #include <linux/workqueue.h>
+#ifdef CONFIG_ARM
+#include <asm/cacheflush.h>
+#include <asm/outercache.h>
+#endif
 
 #define CBUS_EN		0x04
 #define CBUS_BUSY	0x08
@@ -71,6 +77,7 @@ struct rapuyama_wdt {
 	void __iomem *soc;
 	void __iomem *reset;	/* optional */
 	void __iomem *hwsem;	/* optional: cbus hardware semaphore shared with the modem */
+	void __iomem *rst_ready;	/* optional: 0x40000014, read before the reset */
 	unsigned long hwsem_takes, hwsem_misses;
 	spinlock_t lock;
 	struct delayed_work dump;
@@ -103,6 +110,13 @@ static inline void rapuyama_wdt_pinged(void) { }
 
 /* rebootdriver.ldd 0x800cd0bc: irqs off, write 2, spin */
 #define SOC_RESET_VAL	2
+/* E72 bootstrap reboot (rom_core.bin 0x80001c60): 1 first, then wait for bit 1 */
+#define SOC_RESET_PREP	1
+#define RST_READY	BIT(1)
+#define RST_READY_TRIES	65536	/* DRapPowerController::Reset; the bootstrap: 4000 */
+
+/* gazoo status (dev 1 reg 0x16, Symbian's "EGazoo1StaR"): bit 0 power key down, bit 1 charger */
+#define PMIC_REG_STATUS	0x16
 
 static int rapuyama_cbus_wait(struct rapuyama_wdt *rw)
 {
@@ -379,23 +393,74 @@ static int rapuyama_wdt_set_timeout(struct watchdog_device *wdd,
 
 /*
  * power off = expire the pmic watchdog right now, same as symbian's sisa
- * "force power off" and mainline retu-mfd's retu_power_off
+ * "force power off", mainline retu-mfd's retu_power_off and the E72's own
+ * DRapPowerController::PowerOff (rom_core.bin 0x8011714c: the soc counter
+ * reloaded, then 0 to pmic reg 0x17). Symbian resets instead when the charger
+ * is in or the power key is down (status bits 1 and 0), which boots it into
+ * its charging mode; here the pmic decides, the status goes to the log first
  */
 static int rapuyama_wdt_power_off(struct sys_off_data *data)
 {
 	struct rapuyama_wdt *rw = data->cb_data;
+	u16 st;
 
+	writel(SOC_WDT_RELOAD, rw->soc);
+	if (!rapuyama_cbus_read(rw, PMIC_DEV, PMIC_REG_STATUS, &st))
+		pr_emerg("rapuyama-wdt: power off, pmic status %04x%s%s\n", st,
+			 st & BIT(0) ? ", power key down" : "",
+			 st & BIT(1) ? ", charger in" : "");
 	rapuyama_cbus_write(rw, PMIC_DEV, PMIC_REG_WDT, 0);
 	for (;;)
 		cpu_relax();
 	return NOTIFY_DONE;
 }
 
+/* every dirty line of l1 and l2 out to the ram, for the reset and for the log */
+static void rapuyama_write_back_caches(void)
+{
+#ifdef CONFIG_ARM
+	flush_cache_all();
+	outer_flush_all();
+#endif
+}
+
+/*
+ * the reset as Symbian's own reboot does it (bootstrap, rom_core.bin
+ * 0x80001c60, behind Kern::Restart): irqs and fiqs off, 1 to the reset
+ * register, the data cache written back, a short wait, then 0x40000014 read
+ * until bit 1 is set (at most 4000 times), then 2. DRapPowerController::Reset
+ * (0x80117084, a power off with the charger in) does the same without the 1:
+ * l1 and l2 written back, at most 65536 reads, then 2. What the block at
+ * 0x40000000 is, is not known.
+ *
+ * The 2 alone (rebootdriver.ldd) was all this did before: twice the reset
+ * started but Symbian never came up, and the pmic watchdog, fed by no one,
+ * then powered the phone off (after the modem died, and the reboot after a
+ * watchdog self-reset). Without the fifth reg (E5) it is still the 2 alone
+ */
 static int rapuyama_wdt_restart(struct sys_off_data *data)
 {
 	struct rapuyama_wdt *rw = data->cb_data;
+	unsigned int n = RST_READY_TRIES;
+	u32 v = 0;
 
 	local_irq_disable();
+#ifdef CONFIG_ARM
+	local_fiq_disable();
+#endif
+	if (rw->rst_ready) {
+		/* the soc counter must not run out in between */
+		writel(SOC_WDT_RELOAD, rw->soc);
+		writel(SOC_RESET_PREP, rw->reset);
+		rapuyama_write_back_caches();
+		udelay(10);
+		while (!((v = readl(rw->rst_ready)) & RST_READY) && --n)
+			cpu_relax();
+		/* the ram log (ramcon) outlives a warm reset */
+		pr_emerg("rapuyama-wdt: reset, 0x40000014 = %08x after %u reads\n",
+			 v, n ? RST_READY_TRIES - n + 1 : RST_READY_TRIES);
+		rapuyama_write_back_caches();
+	}
 	writel(SOC_RESET_VAL, rw->reset);
 	for (;;)
 		cpu_relax();
@@ -494,6 +559,17 @@ static int rapuyama_wdt_probe(struct platform_device *pdev)
 		if (IS_ERR(rw->hwsem))
 			return PTR_ERR(rw->hwsem);
 	}
+	/*
+	 * only with the reset reg: it is the reset's handshake. Not fatal: a
+	 * probe that fails leaves both watchdogs unfed (the phone goes down)
+	 */
+	if (rw->reset && platform_get_resource(pdev, IORESOURCE_MEM, 4)) {
+		rw->rst_ready = devm_platform_ioremap_resource(pdev, 4);
+		if (IS_ERR(rw->rst_ready)) {
+			dev_warn(dev, "no reset handshake reg: %ld\n", PTR_ERR(rw->rst_ready));
+			rw->rst_ready = NULL;
+		}
+	}
 
 	spin_lock_init(&rw->lock);
 
@@ -547,9 +623,11 @@ static int rapuyama_wdt_probe(struct platform_device *pdev)
 	}
 
 	WRITE_ONCE(rapuyama_pmic, rw);
-	dev_info(dev, "pmic + soc watchdog, %u s%s%s (taken %lu, missed %lu)\n", rw->wdd.timeout,
+	dev_info(dev, "pmic + soc watchdog, %u s%s%s%s (taken %lu, missed %lu)\n", rw->wdd.timeout,
 		 rw->pwrkey ? ", power key" : "",
-		 rw->hwsem ? ", cbus semaphore" : "", rw->hwsem_takes, rw->hwsem_misses);
+		 rw->hwsem ? ", cbus semaphore" : "",
+		 rw->rst_ready ? ", symbian reset sequence" : "",
+		 rw->hwsem_takes, rw->hwsem_misses);
 	return 0;
 }
 
